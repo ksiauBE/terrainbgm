@@ -60,8 +60,29 @@ mesh:                 # optional mesh-shape tuning (defaults off)
   normal_blend: 0.8   #   columns follow the ground-surface normal near the ground,
                       #   blending back to vertical at the lid (xy shift capped at
                       #   half a local cell so cells cannot fold)
+core_angle_deg: 25.0      # optional: rotate the core square (street alignment);
+                          # if omitted and streets_file is given, derived from it
+streets_file: streets.geojson   # optional: GeoJSON LineStrings or JSON polylines
+                                # in the same CRS as `center` (e.g. OSM extract)
 terrain: {mode: stl, stl: ../terrain_final.stl}
 ```
+
+Street alignment (option B): with `streets_file` (crude street centerlines are
+enough), the dominant street direction is derived (length-weighted circular
+mean of segment angles mod 90 deg) and the Cartesian core is built rotated by
+that angle, so street-aligned building footprints coincide with cell faces
+and snap cleanly in snappyHexMesh.  The polar annulus is unchanged; the
+core/annulus seam stays face-matched 1:1 (cyclic shift of the perimeter-node
+mapping).  Real data: `examples/streets_osm.geojson` (bare OSM, WGS84) is converted by
+`examples/fetch_osm_streets.py` (WGS84 -> Lambert 72/EPSG:31370, recentered
+so the A6K reference 50.405062, 4.440837 lands at (0,0), north = +Y) into
+`examples/osm_charleroi_stl.geojson`, the vehicular streets into
+`examples/streets_charleroi.geojson` (1622 ways), plus
+`examples/streets_charleroi.vtk` (legacy VTK line set, z=0) for a quick
+ParaView check against the mesh.  The real network around A6K is dominated
+by ~57.3 deg (mod 90), so `examples/terrain_1km_streets.yaml` derives
+`core_angle_deg = 57.288` from it.  `examples/streets_synthetic.geojson` is
+a synthetic demo.
 
 The legacy explicit form (`rings` + `n_radial_k`, `z_ladder` + `z_top`) is
 still accepted; mixing the two forms for the same section is a config error.

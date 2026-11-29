@@ -100,6 +100,8 @@ class Config:
     quality: QualityConfig = QualityConfig()
     smoothing: SmoothingConfig = SmoothingConfig()
     mesh: MeshTuningConfig = MeshTuningConfig()
+    core_angle_deg: float = 0.0  # core square rotation (street alignment)
+    streets_file: str | None = None  # optional street polylines (see streets.py)
 
     # ---- derived quantities -------------------------------------------------
     @property
@@ -150,6 +152,8 @@ _DEFAULTS: dict[str, Any] = {
     "quality": {},
     "smoothing": {},
     "mesh": {},
+    "core_angle_deg": 0.0,
+    "streets_file": None,
 }
 
 
@@ -198,6 +202,23 @@ def load_config(path: str | Path) -> Config:
             raise ConfigError(f"terrain STL not found: {sp}")
         data = dict(data)
         data["terrain"] = dict(td, stl=str(sp))
+    # resolve streets_file and derive core_angle_deg from it unless given
+    sf = data.get("streets_file")
+    if sf:
+        sp = Path(str(sf))
+        if not sp.is_absolute():
+            sp = (p.parent / sp).resolve()
+        if not sp.exists():
+            raise ConfigError(f"streets file not found: {sp}")
+        data = dict(data)
+        data["streets_file"] = str(sp)
+        if "core_angle_deg" not in data:
+            from .streets import StreetsError, streets_angle_from_file
+
+            try:
+                data["core_angle_deg"] = streets_angle_from_file(sp)
+            except StreetsError as e:
+                raise ConfigError(str(e)) from e
     return config_from_dict(data)
 
 
@@ -543,6 +564,15 @@ def config_from_dict(data: dict[str, Any]) -> Config:
     if not (0.0 <= mesh.normal_blend <= 1.0):
         raise ConfigError("mesh.normal_blend must be in [0, 1]")
 
+    # ---- core rotation / street alignment -------------------------------------
+    core_angle_deg = float(d.get("core_angle_deg"))
+    if not math.isfinite(core_angle_deg):
+        raise ConfigError("core_angle_deg must be finite")
+    core_angle_deg = core_angle_deg % 90.0  # a square has 90 deg symmetry
+    streets_file = d.get("streets_file")
+    if streets_file is not None and not isinstance(streets_file, str):
+        raise ConfigError("'streets_file' must be a path string")
+
     return Config(
         center=center,
         core_half=core_half,
@@ -561,4 +591,6 @@ def config_from_dict(data: dict[str, Any]) -> Config:
         quality=quality,
         smoothing=smoothing,
         mesh=mesh,
+        core_angle_deg=core_angle_deg,
+        streets_file=streets_file,
     )

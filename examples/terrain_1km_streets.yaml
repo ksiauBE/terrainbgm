@@ -1,0 +1,29 @@
+center:
+- -28.14535
+- 119.6424
+core_half: 150
+n_sectors: 24
+n_azim: 6
+radius: 1000.0
+annulus:
+  r1: 512.227407
+  growth: 1.25
+  radial: auto
+z:
+  first: 2.0
+  growth: 1.2
+  layers: lid
+  top: 400.0
+smoothing:
+  enabled: true
+  iterations: 10
+  omega: 0.5
+terrain:
+  mode: stl
+  stl: ../terrain_final.stl
+mesh:
+  plan_smooth: 8
+  plan_omega: 0.5
+  slope_lift: 0.5
+  normal_blend: 0.6
+streets_file: streets_charleroi.geojson

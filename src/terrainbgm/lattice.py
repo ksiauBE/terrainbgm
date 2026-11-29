@@ -204,20 +204,30 @@ def build_plan_lattice(cfg: Config) -> PlanLattice:
     q4 = n_rays // 4  # rays per quadrant (== core_nx == core_ny)
     angles = ray_angles(cfg.n_sectors, cfg.n_azim)
 
-    # ---- 1-D core node sets from direct ray/square hits --------------------
-    # top rays l in [0, q4] (angles 45..135 deg) -> x coordinates of X
-    # right rays l in [3*q4, n_rays) (angles 315..405 deg) -> y coordinates of Y
+    # Core frame: the square is rotated by core_angle_deg (street alignment).
+    # All square/ray intersections are computed in the core frame (axis-aligned
+    # square centered at the origin) and mapped back to world coordinates, so
+    # the exact float-key sharing at the core/annulus seam is preserved.
+    th = math.radians(cfg.core_angle_deg)
+    cu, su = math.cos(th), math.sin(th)
+
+    def to_world(a: float, b: float) -> tuple[float, float]:
+        return (cx + a * cu - b * su, cy + a * su + b * cu)
+
+    # ---- 1-D core node sets from direct ray/square hits (core frame) --------
+    # top rays l in [0, q4] (core-frame angles 45..135 deg) -> a coordinates
+    # right rays l in [3*q4, n_rays) -> b coordinates
     xs: set[float] = set()
-    ys: set[float] = {cy + h}  # corner at 45 deg (top ray l = 0 hits (cx+h, cy+h))
+    ys: set[float] = {h}  # corner at core-frame 45 deg hits (h, h)
     for l in range(n_rays):
-        a = float(angles[l])
+        a = float(angles[l])  # core-frame ray angle (square is axis-aligned here)
         if l % q4 == 0:
-            # exact diagonal ray -> exact square corner
-            su = 1.0 if math.cos(a) >= 0.0 else -1.0
-            sv = 1.0 if math.sin(a) >= 0.0 else -1.0
-            hx, hy = cx + su * h, cy + sv * h
+            # exact diagonal ray -> exact square corner (core frame)
+            au = 1.0 if math.cos(a) >= 0.0 else -1.0
+            av = 1.0 if math.sin(a) >= 0.0 else -1.0
+            hx, hy = au * h, av * h
         else:
-            hx, hy = ray_square_hit(a, cfg.center, h)
+            hx, hy = ray_square_hit(a, (0.0, 0.0), h)
         if l <= q4:  # top quadrant rays hit the top edge (or a top corner)
             xs.add(hx)
         if l >= 3 * q4:  # right quadrant rays hit the right edge (or corner)
@@ -229,12 +239,12 @@ def build_plan_lattice(cfg: Config) -> PlanLattice:
             f"core node set size mismatch: |X|={x_nodes.shape[0]}, |Y|={y_nodes.shape[0]} "
             f"(both must be n_rays/4 + 1 = {q4 + 1})"
         )
-    if x_nodes[0] != cx - h or x_nodes[-1] != cx + h or y_nodes[0] != cy - h or y_nodes[-1] != cy + h:
+    if x_nodes[0] != -h or x_nodes[-1] != h or y_nodes[0] != -h or y_nodes[-1] != h:
         raise LatticeError("core node sets do not span the full square edge")
     # symmetric grading (SPEC 4.4): node sets symmetric about the center
     if not (
-        np.allclose(x_nodes, 2.0 * cx - x_nodes[::-1], rtol=1e-12, atol=1e-9 * h)
-        and np.allclose(y_nodes, 2.0 * cy - y_nodes[::-1], rtol=1e-12, atol=1e-9 * h)
+        np.allclose(x_nodes, -x_nodes[::-1], rtol=1e-12, atol=1e-9 * h)
+        and np.allclose(y_nodes, -y_nodes[::-1], rtol=1e-12, atol=1e-9 * h)
     ):
         raise LatticeError("core node sets are not symmetric about the center")
 
@@ -251,24 +261,33 @@ def build_plan_lattice(cfg: Config) -> PlanLattice:
             pts.append(key)
         return i
 
-    # core tensor grid, row-major (j = y index, i = x index)
+    # core tensor grid, row-major (j = b index, i = a index); world coords
     core_id = np.empty((q4 + 1, q4 + 1), dtype=np.int64)
     for j in range(q4 + 1):
         for i in range(q4 + 1):
-            core_id[j, i] = pid(float(x_nodes[i]), float(y_nodes[j]))
+            core_id[j, i] = pid(*to_world(float(x_nodes[i]), float(y_nodes[j])))
 
-    # square-boundary node per ray, taken from the core perimeter by index
-    # (mathematically exact; guarantees identical float keys with the core)
+    # core-perimeter node per perimeter index p (core-frame ray p hits the
+    # square; index mapping guarantees identical float keys with the core grid)
+    per_p = np.empty(n_rays, dtype=np.int64)
+    for l in range(n_rays):
+        if l <= q4:  # top edge, core-frame angle 45 -> 135 deg
+            per_p[l] = core_id[q4, q4 - l]  # (X[q4-l], +h)
+        elif l <= 2 * q4:  # left edge, angle 135 -> 225 deg
+            per_p[l] = core_id[2 * q4 - l, 0]  # (-h, Y[2*q4-l])
+        elif l <= 3 * q4:  # bottom edge, angle 225 -> 315 deg
+            per_p[l] = core_id[0, l - 2 * q4]  # (X[l-2*q4], -h)
+        else:  # right edge, angle 315 -> 405 deg
+            per_p[l] = core_id[l - 3 * q4, q4]  # (+h, Y[l-3*q4])
+    # square-boundary node per world ray l: cyclic shift by the rotation
+    # (in units of the ray increment) so each world ray keeps its nearest
+    # perimeter node; a constant shift keeps the seam bijective and the
+    # wedges non-crossing
+    inc = 2.0 * math.pi / n_rays
+    shift = int(round(th / inc)) % n_rays
     bnd0 = np.empty(n_rays, dtype=np.int64)
     for l in range(n_rays):
-        if l <= q4:  # top edge, angle 45 -> 135 deg
-            bnd0[l] = core_id[q4, q4 - l]  # (X[q4-l], cy+h)
-        elif l <= 2 * q4:  # left edge, angle 135 -> 225 deg
-            bnd0[l] = core_id[2 * q4 - l, 0]  # (cx-h, Y[2*q4-l])
-        elif l <= 3 * q4:  # bottom edge, angle 225 -> 315 deg
-            bnd0[l] = core_id[0, l - 2 * q4]  # (X[l-2*q4], cy-h)
-        else:  # right edge, angle 315 -> 405 deg
-            bnd0[l] = core_id[l - 3 * q4, q4]  # (cx+h, Y[l-3*q4])
+        bnd0[l] = per_p[(l - shift) % n_rays]
 
     # ---- ring boundaries and radial nodes ------------------------------------
     n_rings = cfg.n_rings
