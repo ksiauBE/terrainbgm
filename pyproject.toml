@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "terrainbgm"
+version = "0.1.0"
+description = "Terrain-following O-grid background mesh generator emitting direct OpenFOAM constant/polyMesh output"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "scipy",
+    "pyyaml",
+    "trimesh",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+# rtree accelerates trimesh ray casting (~4x on a 527k-triangle STL); without
+# it the bundled pure-numpy ray caster is used, so this extra is optional.
+fast = ["rtree"]
+
+[project.scripts]
+terrainbgm = "terrainbgm.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

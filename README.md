@@ -1,0 +1,75 @@
+# terrainbgm (M1-M3)
+
+Pure-Python generator of terrain-following O-grid **background** meshes for
+OpenFOAM, emitted directly as `constant/polyMesh` (no blockMesh, no OpenFOAM
+needed to generate). See `SPEC.md` for the authoritative specification.
+
+## Quickstart
+
+```bash
+python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev,fast]"   # fast = optional rtree for trimesh ray casting
+.venv/bin/python -m terrainbgm gen examples/terrain_1km.yaml -o case/constant/polyMesh
+.venv/bin/python -m terrainbgm check examples/terrain_1km.yaml
+.venv/bin/pytest                      # full suite: tests 1-10 (53 tests)
+```
+
+- `gen config.yaml -o case/constant/polyMesh [--emit blockmesh]` — build the
+  O-grid, sample terrain if `terrain.mode: stl`, run the trilinear Jacobian
+  quality gate, emit polyMesh (points/faces/owner/neighbour/boundary; patches
+  `ground` wall, `atmosphere` patch, `sky` patch). Refuses to emit on FAIL.
+  If the output path is `<case>/constant/polyMesh`, `gen` also creates
+  `<case>/system/controlDict` and `<case>/post.foam` **if absent** (never
+  overwrites), so the case opens directly in ParaView.
+- `check config.yaml` — full quality report, no emit. Exit codes: 0 pass,
+  1 quality fail, 2 config/terrain error.
+- `stats config.yaml` — cell counts per region, quality histograms.
+
+Examples: `examples/flat_1km.yaml` (flat terrain) and `examples/terrain_1km.yaml`
+(STL mode, 1 km radius centered on the `terrain_final.stl` bbox center);
+generated cases are in `output/flat_1km/` and `output/terrain_1km/`.
+
+## Layout (M1+M2)
+
+```
+src/terrainbgm/
+  config.py       dataclasses + YAML/JSON loading & validation
+  lattice.py      O-grid plan lattice (core + annulus), face matching
+  terrain.py      STL loading (trimesh / numpy fallback), ray casting,
+                  height-field assertion, 0.5x-spacing low-pass, slope
+  columns.py      column construction: blocks per column on the z interfaces
+  surfaces.py     smoothed-surface ladder S_k = lowpass(z_ground, sigma_k),
+                  monotonicity invariant (envelope), min_thickness
+  adapt.py        adaptive per-node sigma (measured halving, log-smoothed
+                  multiplier field, floor 0.25) + quality-gate feedback;
+                  AdaptError only on negative volume / unsatisfiable ladder
+  quality.py      trilinear Jacobian gate (8 corners + 8 Gauss points) + metrics
+  polywriter.py   face/owner/neighbour topology, direct polyMesh emission, verifier
+  iofmt.py        chunked numpy FoamFile text I/O (v2606 ASCII, %.12g)
+  blockmesh.py    blockMeshDict debug emitter (--emit blockmesh)
+  cli.py          gen / check / stats
+tests/            test_lattice (8.1), test_terrain (8.5), test_surfaces (8.4),
+                  test_quality, test_polywriter (8.2, 8.3, 8.6, 8.7),
+                  test_acceptance (CLIFF-lite 30 deg, CLIFF-60, VALLEY,
+                  OVERHANG-CLIFF 8.8-8.10)
+```
+
+## M3: terrain-following surfaces (done)
+
+Instead of normal extrusion, block interfaces are a smoothed-surface ladder:
+`S_0 = z_ground` exactly, `S_k = gaussian_lowpass(z_ground, sigma_k)` with
+`sigma_k(n) = max(1.5 * growth^k * spacing(n), t_k / tan(45 deg))`, capped so
+the smoothing drop cannot eat the block thickness; `B_k = S_k + z_ladder[k-1]`,
+`B_K = z_top` flat. Monotonicity `B_{k+1} - B_k >= min_thickness`
+(= 2 x smallest plan cell) is enforced by a forward envelope and by locally
+reducing sigma where the nominal ladder would violate it (adapt.py). The
+quality gate then feeds FAIL cells back into sigma; the generator never emits
+a mesh with negative-volume cells (vertical columns: det(J) = det2D x block
+thickness, so monotonicity implies det > 0).
+
+Real-terrain 1 km case (`examples/terrain_1km.yaml`, `terrain_final.stl`
+bbox center, 1 km radius, 2 m mean core cells, 2 m first z-layer):
+123,138 points / 115,056 cells / 353,160 faces, quality gate PASS on all
+cells (det_min 2.42, det_ratio 8.95, non-ortho proxy max 40.7 deg,
+near-ground aspect 146), `check` exit 0, byte-identical on regeneration.
+First z-layer thickness: mean 2.00 m (floor 1.33 m where the monotonicity
+envelope lifts at steep spots).

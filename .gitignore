@@ -1,0 +1,10 @@
+# large binary inputs and generated cases
+*.stl
+output/
+
+# local env / caches
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.egg-info/
