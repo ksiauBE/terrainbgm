@@ -47,6 +47,17 @@ class QualityConfig:
 
 
 @dataclass(frozen=True)
+class SmoothingConfig:
+    """Optional post-generation Laplacian smoothing of the interior z
+    interfaces (smooth.py).  Disabled by default; boundaries (ground, lid,
+    outer ring) are never moved."""
+
+    enabled: bool = False
+    iterations: int = 5
+    omega: float = 0.6  # under-relaxation factor in (0, 1]
+
+
+@dataclass(frozen=True)
 class Config:
     center: tuple[float, float]
     core_half: float
@@ -63,6 +74,7 @@ class Config:
     sigma_growth: float
     terrain: TerrainConfig = TerrainConfig()
     quality: QualityConfig = QualityConfig()
+    smoothing: SmoothingConfig = SmoothingConfig()
 
     # ---- derived quantities -------------------------------------------------
     @property
@@ -111,6 +123,7 @@ _DEFAULTS: dict[str, Any] = {
     "sigma_growth": 2.0,
     "terrain": {"mode": "flat", "z": 0.0},
     "quality": {},
+    "smoothing": {},
 }
 
 
@@ -148,18 +161,18 @@ def load_config(path: str | Path) -> Config:
         data = yaml.safe_load(text)
     if not isinstance(data, dict):
         raise ConfigError(f"config root must be a mapping, got {type(data).__name__}")
-    cfg = config_from_dict(data)
-    if cfg.terrain.mode == "stl":
-        assert cfg.terrain.stl is not None
-        sp = Path(cfg.terrain.stl)
+    # resolve a relative STL path up-front so config_from_dict can inspect the
+    # terrain z-range (needed for z.layers: "lid")
+    td = data.get("terrain")
+    if isinstance(td, dict) and td.get("mode") == "stl" and td.get("stl"):
+        sp = Path(str(td["stl"]))
         if not sp.is_absolute():
             sp = (p.parent / sp).resolve()
         if not sp.exists():
             raise ConfigError(f"terrain STL not found: {sp}")
-        cfg = dataclasses.replace(
-            cfg, terrain=dataclasses.replace(cfg.terrain, stl=str(sp))
-        )
-    return cfg
+        data = dict(data)
+        data["terrain"] = dict(td, stl=str(sp))
+    return config_from_dict(data)
 
 
 def config_from_dict(data: dict[str, Any]) -> Config:
@@ -238,7 +251,68 @@ def config_from_dict(data: dict[str, Any]) -> Config:
         )
 
     # ---- rings / radial -----------------------------------------------------
-    rings = _as_float_list(d.get("rings"), "rings")
+    # Legacy form: explicit `rings` + `n_radial_k`.  Simple form: `radius` +
+    # `annulus: {r1, growth, radial}` — rings and per-ring cell counts are
+    # then derived automatically (ratio <= growth by construction).
+    annulus = d.get("annulus") or {}
+    if not isinstance(annulus, dict):
+        raise ConfigError("'annulus' must be a mapping")
+    has_rings, has_radius = "rings" in d, "radius" in d
+    if has_rings == has_radius:  # both or neither
+        raise ConfigError(
+            "specify the outer boundary either as 'rings' (legacy) or as "
+            "'radius' (+ optional 'annulus'), not both/neither"
+        )
+    if "rings" in d and "radial" in annulus:
+        raise ConfigError("use either 'n_radial_k' or 'annulus.radial', not both")
+
+    if "rings" in d:
+        rings = _as_float_list(d["rings"], "rings")
+        n_radial_k = _as_int_list(d["n_radial_k"], "n_radial_k")
+    else:
+        radius = d.get("radius")
+        if not isinstance(radius, (int, float)) or isinstance(radius, bool) or radius <= 0:
+            raise ConfigError("'radius' must be a positive number (outer ring radius)")
+        radius = float(radius)
+        growth = float(annulus.get("growth", 1.25))
+        if not (1.0 < growth <= 1.25 + 1e-12):
+            raise ConfigError(f"annulus.growth must be in (1.0, 1.25], got {growth}")
+        r1 = annulus.get("r1")
+        if r1 is None:
+            # default: smallest multiple of 5 m clearing the core square corner
+            r1 = math.ceil(math.sqrt(2.0) * core_half * 1.02 / 5.0) * 5.0
+        r1 = float(r1)
+        if r1 <= 0 or r1 >= radius:
+            raise ConfigError(f"annulus.r1 must be in (0, radius={radius}), got {r1}")
+        rings_l = [r1]
+        while rings_l[-1] * growth < radius:
+            rings_l.append(math.floor(rings_l[-1] * growth * 1e6) / 1e6)
+        rings_l.append(radius)
+        rings = tuple(rings_l)
+
+        radial = annulus.get("radial", "auto")
+        if isinstance(radial, str):
+            if radial != "auto":
+                raise ConfigError("annulus.radial must be 'auto', an int, or a list")
+            # auto: aim for roughly square annulus cells — radial cell size
+            # ~ azimuthal cell size at mid-ring, but never finer than the mean
+            # core edge (ring 1's inner boundary is the core square)
+            core_edge = 2.0 * core_half / core_nx
+            n_rays = n_sectors * n_azim
+            counts = []
+            r_prev = core_half
+            for rk in rings:
+                target = max(core_edge, math.pi * (r_prev + rk) / n_rays)
+                counts.append(max(1, int(round((rk - r_prev) / target))))
+                r_prev = rk
+            n_radial_k = tuple(counts)
+        elif isinstance(radial, int) and not isinstance(radial, bool):
+            if radial < 1:
+                raise ConfigError("annulus.radial must be >= 1")
+            n_radial_k = (radial,) * len(rings)
+        else:
+            n_radial_k = _as_int_list(radial, "annulus.radial")
+
     if any(r <= 0 for r in rings):
         raise ConfigError("'rings' radii must be positive")
     for k in range(len(rings) - 1):
@@ -253,8 +327,6 @@ def config_from_dict(data: dict[str, Any]) -> Config:
             f"rings[0] = {rings[0]} must be >= sqrt(2)*core_half = "
             f"{math.sqrt(2.0) * core_half:.6f} so the first ring arc clears the core square"
         )
-
-    n_radial_k = _as_int_list(d.get("n_radial_k"), "n_radial_k")
     if len(n_radial_k) != len(rings):
         raise ConfigError(
             f"'n_radial_k' must have one entry per ring ({len(rings)}), got {len(n_radial_k)}"
@@ -263,7 +335,88 @@ def config_from_dict(data: dict[str, Any]) -> Config:
         raise ConfigError("'n_radial_k' entries must be >= 1")
 
     # ---- z ladder -----------------------------------------------------------
-    z_ladder = _as_float_list(d.get("z_ladder"), "z_ladder")
+    # Legacy form: explicit `z_ladder` (cumulative interface heights) + `z_top`.
+    # Simple form: `z: {first, growth, layers, top}` — thicknesses
+    # first*growth^k (floored so the expansion ratio stays <= growth) and the
+    # cumulative ladder are derived automatically.
+    has_zl, has_z = "z_ladder" in d, "z" in d
+    if has_zl == has_z:  # both or neither
+        raise ConfigError(
+            "specify the axial ladder either as 'z_ladder'+'z_top' (legacy) or "
+            "as 'z: {first, growth, layers, top}', not both/neither"
+        )
+    if "z_ladder" in d:
+        z_ladder = _as_float_list(d["z_ladder"], "z_ladder")
+        z_top = d.get("z_top")
+        if not isinstance(z_top, (int, float)) or isinstance(z_top, bool):
+            raise ConfigError("'z_top' must be a number")
+        z_top = float(z_top)
+    else:
+        zc = d["z"]
+        if not isinstance(zc, dict):
+            raise ConfigError("'z' must be a mapping")
+        first = float(zc.get("first", 2.0))
+        growth = float(zc.get("growth", 1.2))
+        layers_raw = zc.get("layers", 8)
+        top = zc.get("top")
+        if not isinstance(top, (int, float)) or isinstance(top, bool):
+            raise ConfigError("z.top must be a number (lid height above sea level)")
+        z_top = float(top)
+        if not (1.0 < growth <= 1.2 + 1e-12):
+            raise ConfigError(f"z.growth must be in (1.0, 1.2], got {growth}")
+        if isinstance(layers_raw, str):
+            if layers_raw not in ("lid", "top", "auto"):
+                raise ConfigError(
+                    "z.layers must be a positive int or 'lid' (auto-fill up to z.top), "
+                    f"got {layers_raw!r}"
+                )
+            # resolve terrain z max: flat mode uses terrain.z; stl reads the STL bounds
+            tmode = (d.get("terrain") or {}).get("mode", "flat")
+            if tmode == "stl":
+                from .terrain import load_stl_triangles
+
+                stl = (d.get("terrain") or {}).get("stl")
+                if not stl:
+                    raise ConfigError("terrain.mode 'stl' requires terrain.stl <path>")
+                tri = load_stl_triangles(stl)
+                z_ref = float(tri[:, :, 2].max())
+            else:
+                z_ref = float((d.get("terrain") or {}).get("z", 0.0))
+            # largest n with cumsum(first, growth, n) <= top - z_ref - first
+            # (reserve one first-layer of clearance so the lid block stays valid)
+            budget = z_top - z_ref - first
+            if budget < first:
+                raise ConfigError(
+                    f"z.top ({z_top}) too low for terrain z max {z_ref}: no layer fits"
+                )
+            cum = 0.0
+            t = first
+            layers = 0
+            while cum + t <= budget + 1e-12:
+                cum += t
+                layers += 1
+                t = math.floor(t * growth * 1e6) / 1e6
+            if layers < 1:
+                raise ConfigError(
+                    f"z.top ({z_top}) leaves no room for a first layer of {first} m "
+                    f"above terrain z max {z_ref}"
+                )
+        else:
+            layers = int(layers_raw)
+            if layers < 1:
+                raise ConfigError("z.layers must be >= 1")
+        th = []
+        t = first
+        for _ in range(layers):
+            th.append(t)
+            t = math.floor(t * growth * 1e6) / 1e6  # keep t_{k+1}/t_k <= growth
+        c = 0.0
+        z_ladder_l = []
+        for x in th:
+            c += x
+            z_ladder_l.append(c)
+        z_ladder = tuple(z_ladder_l)
+
     if any(h <= 0 for h in z_ladder):
         raise ConfigError("'z_ladder' heights must be positive")
     for k in range(len(z_ladder) - 1):
@@ -271,11 +424,6 @@ def config_from_dict(data: dict[str, Any]) -> Config:
             raise ConfigError("'z_ladder' must be strictly increasing")
     if z_ladder[0] > 30.0 + 1e-12:
         raise ConfigError(f"first z interface must be <= 30 m, got {z_ladder[0]}")
-
-    z_top = d.get("z_top")
-    if not isinstance(z_top, (int, float)) or isinstance(z_top, bool):
-        raise ConfigError("'z_top' must be a number")
-    z_top = float(z_top)
 
     terrain_d = d.get("terrain") or {}
     if not isinstance(terrain_d, dict):
@@ -336,6 +484,20 @@ def config_from_dict(data: dict[str, Any]) -> Config:
     if quality.aspect_max < 1.0:
         raise ConfigError("quality.aspect_max must be >= 1")
 
+    # ---- optional post-generation smoothing -----------------------------------
+    sm = d.get("smoothing") or {}
+    if not isinstance(sm, dict):
+        raise ConfigError("'smoothing' must be a mapping")
+    smoothing = SmoothingConfig(
+        enabled=bool(sm.get("enabled", SmoothingConfig.enabled)),
+        iterations=int(sm.get("iterations", SmoothingConfig.iterations)),
+        omega=float(sm.get("omega", SmoothingConfig.omega)),
+    )
+    if smoothing.iterations < 0:
+        raise ConfigError("smoothing.iterations must be >= 0")
+    if not (0.0 < smoothing.omega <= 1.0):
+        raise ConfigError("smoothing.omega must be in (0, 1]")
+
     return Config(
         center=center,
         core_half=core_half,
@@ -352,4 +514,5 @@ def config_from_dict(data: dict[str, Any]) -> Config:
         sigma_growth=sigma_growth,
         terrain=terrain,
         quality=quality,
+        smoothing=smoothing,
     )

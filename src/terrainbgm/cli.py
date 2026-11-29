@@ -10,10 +10,28 @@ Exit codes: 0 pass, 1 quality fail, 2 config/terrain error.
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 
 import numpy as np
+
+logger = logging.getLogger("terrainbgm")
+
+
+class _ElapsedFormatter(logging.Formatter):
+    def format(self, record):
+        record.elapsed = f"{record.relativeCreated / 1000.0:8.1f}s"
+        return super().format(record)
+
+
+def _setup_logging(quiet: bool) -> None:
+    if not logger.handlers:  # idempotent across repeated main() calls (tests)
+        h = logging.StreamHandler(sys.stderr)
+        h.setFormatter(_ElapsedFormatter("[%(elapsed)s] %(message)s"))
+        logger.addHandler(h)
+        logger.propagate = False
+    logger.setLevel(logging.WARNING if quiet else logging.INFO)
 
 from . import iofmt
 from .adapt import AdaptError, solve_adaptive
@@ -86,15 +104,29 @@ def ensure_case_files(case_dir: str | Path) -> list[str]:
 def _build(cfg_path: str):
     """Full M3 pipeline: config -> plan -> terrain sample -> adaptive ladder
     (stl mode) -> mesh.  Returns (cfg, terrain, mesh, adapt_report)."""
+    logger.info("loading config %s", cfg_path)
     cfg = load_config(cfg_path)
+    logger.info("building plan lattice (core %dx%d, %d sectors x %d azim, %d rings)",
+                cfg.core_nx, cfg.core_ny, cfg.n_sectors, cfg.n_azim, cfg.n_rings)
     plan = build_plan_lattice(cfg)
+    logger.info("plan lattice: %d points, %d cells", plan.n_plan_points, plan.n_plan_cells)
     terrain = None
     adapt_report = None
     if cfg.terrain.mode == "stl":
+        logger.info("sampling terrain from %s on %d nodes", cfg.terrain.stl, plan.n_plan_points)
         terrain = sample_terrain(cfg.terrain.stl, plan)
-        _ladder, mesh, adapt_report = solve_adaptive(cfg, plan, terrain)
+        logger.info("adaptive ladder: %d z levels", cfg.n_z)
+        ladder, mesh, adapt_report = solve_adaptive(cfg, plan, terrain)
+        if cfg.smoothing.enabled:
+            from .smooth import smooth_mesh
+
+            logger.info("laplacian smoothing: %d iterations, omega=%.3g",
+                        cfg.smoothing.iterations, cfg.smoothing.omega)
+            ladder, mesh, smooth_info = smooth_mesh(cfg, plan, terrain, ladder)
+            print(smooth_info.summary())
     else:
         mesh = build_mesh(cfg, plan=plan)
+    logger.info("mesh built: %d points, %d cells", mesh.points.shape[0], mesh.n_cells)
     return cfg, terrain, mesh, adapt_report
 
 
@@ -140,7 +172,9 @@ def cmd_gen(args: argparse.Namespace) -> int:
     _print_terrain(terrain)
     if adapt_report is not None:
         print(adapt_report.summary())
+    logger.info("running trilinear Jacobian quality gate on %d cells", mesh.n_cells)
     report = quality_report(mesh, cfg)
+    logger.info("quality gate: PASS=%d WARN=%d FAIL=%d", report.n_pass, report.n_warn, report.n_fail)
     if report.n_fail:
         print("QUALITY FAIL — refusing to emit (SPEC 5: never emit an invalid mesh)")
         _print_report(cfg, mesh, report)
@@ -159,6 +193,7 @@ def cmd_gen(args: argparse.Namespace) -> int:
         for w in written:
             print(f"wrote case file (was absent) -> {w}")
         return 0
+    logger.info("emitting polyMesh -> %s", args.output)
     stats = emit_polymesh(mesh, cfg, args.output)
     print(f"wrote polyMesh -> {args.output}")
     print(
@@ -238,17 +273,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("config")
     p.add_argument("-o", "--output", required=True, help="output polyMesh dir")
     p.add_argument("--emit", choices=["poly", "blockmesh"], default="poly")
+    p.add_argument("-q", "--quiet", action="store_true", help="suppress progress logging")
     p.set_defaults(func=cmd_gen)
 
     p = sub.add_parser("check", help="full quality report, no emit on FAIL")
     p.add_argument("config")
+    p.add_argument("-q", "--quiet", action="store_true")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("stats", help="cell counts per region, quality histograms")
     p.add_argument("config")
+    p.add_argument("-q", "--quiet", action="store_true")
     p.set_defaults(func=cmd_stats)
 
     args = ap.parse_args(argv)
+    _setup_logging(getattr(args, "quiet", False))
     return int(args.func(args))
 
 

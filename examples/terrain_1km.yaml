@@ -1,58 +1,26 @@
-center:
-- -28.14535
-- 119.6424
-core_half: 36.0
-n_azim: 6
-n_radial_k:
-- 6
-- 4
-- 4
-- 3
-- 3
-- 3
-- 2
-- 2
-- 2
-- 2
-- 2
-- 2
-- 2
-- 1
-n_sectors: 24
-rings:
-- 55.0
-- 68.75
-- 85.9375
-- 107.421875
-- 134.277343
-- 167.846678
-- 209.808347
-- 262.260433
-- 327.825541
-- 409.781926
-- 512.227407
-- 640.284258
-- 800.355322
-- 1000.0
-sigma_growth: 2.0
+# Real-terrain 1 km background mesh (simple schema).
+# Annular section and axial ladder are derived from the few knobs below;
+# the legacy explicit form (rings/n_radial_k/z_ladder) is still accepted.
+center: [-28.14535, 119.6424]   # bbox center of terrain_final.stl
+core_half: 150                  # Cartesian core half-width (m)
+n_sectors: 24                   # 15 deg sectors
+n_azim: 6                       # azimuthal cells per sector
+radius: 1000.0                  # outer radius (m) -> 1 km domain
+annulus:
+  r1: 512.227407                # first ring radius (>= sqrt(2)*core_half); default: auto
+  growth: 1.25                  # ring radius growth ratio (<= 1.25); intermediate rings auto-filled
+  radial: auto                  # per-ring radial cell counts: "auto" (roughly square cells), int, or list
+z:
+  first: 2.0                    # first layer thickness above terrain (m, <= 30)
+  growth: 1.2                   # z-block expansion (<= 1.2)
+  layers: lid                    # terrain-following z blocks below the lid; use "lid" to
+                                # auto-fill all the way up to z.top (reserving lid clearance)
+  top: 400.0                    # flat lid height z_top (m); the top block between the last
+                                # interface and z.top is the lid block (catch-all)
+smoothing:
+  enabled: true                 # post-generation Laplacian smoothing of interior interfaces
+  iterations: 10
+  omega: 0.5
 terrain:
   mode: stl
   stl: ../terrain_final.stl
-z_ladder:
-- 2.0
-- 4.4
-- 7.28
-- 10.736
-- 14.8832
-- 19.85984
-- 25.831806999999998
-- 32.998166999999995
-- 41.597798999999995
-- 51.917356999999996
-- 64.300826
-- 79.160988
-- 96.993182
-- 118.39181400000001
-- 144.070172
-- 174.88420100000002
-z_top: 400.0

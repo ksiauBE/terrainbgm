@@ -19,6 +19,8 @@ Pure functions: numpy arrays / frozen dataclasses in and out.
 
 from __future__ import annotations
 
+import logging
+
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +31,9 @@ try:  # scipy is a project dep; KDTree used for the low-pass neighborhood graph
     from scipy.spatial import cKDTree
 except ImportError:  # pragma: no cover
     cKDTree = None
+
+
+logger = logging.getLogger("terrainbgm.terrain")
 
 
 class TerrainError(Exception):
@@ -328,6 +333,7 @@ def sample_terrain(stl_path: str | Path, plan) -> TerrainField:
     identical z to 4e-14); otherwise the bundled numpy grid caster runs, so
     there is no hard trimesh/rtree dependency.
     """
+    logger.info("loading STL %s", stl_path)
     p = Path(stl_path)
     if not p.exists():
         raise TerrainError(f"STL not found: {p}")
@@ -355,11 +361,16 @@ def sample_terrain(stl_path: str | Path, plan) -> TerrainField:
             n_tri = int(tri.shape[0])
             if n_tri == 0:
                 raise TerrainError(f"{p}: STL contains no triangles")
+        backend = "numpy grid caster"
         hits = ray_cast_all(tri, xy)
+    else:
+        backend = "trimesh/rtree"
+    logger.info("STL loaded: %d triangles; ray-casting %d nodes (%s)", n_tri, xy.shape[0], backend)
     z_raw = assert_height_field(hits, xy)
     spacing = local_spacing(xy, plan.cells)
     z_ground = lowpass_heights(xy, z_raw, sigma_factor=0.5, spacing=spacing)
     slope = slope_magnitude(xy, z_ground, plan.cells)
+    logger.info("terrain sampled: z in [%.6g, %.6g], max slope %.4f", z_raw.min(), z_raw.max(), float(slope.max()))
     return TerrainField(
         z_ground=z_ground,
         z_raw=z_raw,

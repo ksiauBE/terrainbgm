@@ -23,9 +23,12 @@ Algorithm (all per plan node, levels fixed bottom-up):
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import numpy as np
+
+logger = logging.getLogger("terrainbgm.adapt")
 
 from .columns import build_mesh
 from .config import Config
@@ -114,6 +117,8 @@ def adapt_monotonicity(
         for _attempt in range(max_iter):
             viol = (dh + Sk - S[k - 1]) < min_t * (1.0 - 1e-9)
             n_viol = int(viol.sum())
+            logger.info("level %d/%d: sigma adaptation attempt %d, violations=%d",
+                        k, n_z - 1, _attempt + 1, n_viol)
             if n_viol == 0:
                 break
             if n_viol_prev is not None and n_viol >= n_viol_prev:
@@ -183,8 +188,10 @@ def solve_adaptive(
         return SurfaceLadder(S=np.array(S_list), B=Badj, sigma=base * mult, sigma_mult=mult), lifted
 
     ladder, lifted = assemble(S, sigma_mult)
+    logger.info("monotonicity envelope: %d lifts (min_thickness=%.6g)", lifted, min_t)
     mesh = build_mesh(cfg, plan=plan, terrain=terrain, ladder=ladder)
     best = (quality_report(mesh, cfg).n_fail, ladder, mesh, sigma_mult.copy(), S)
+    logger.info("quality feedback: initial FAIL cells=%d", best[0])
     rounds = 0
     while best[0] > 0 and rounds < max_iter:
         rounds += 1
@@ -210,6 +217,7 @@ def solve_adaptive(
         ladder2, _ = assemble(S2, mult)
         mesh2 = build_mesh(cfg, plan=plan, terrain=terrain, ladder=ladder2)
         rep2 = quality_report(mesh2, cfg)
+        logger.info("quality feedback round %d: FAIL cells=%d", rounds, rep2.n_fail)
         if rep2.n_fail < best[0]:
             best = (rep2.n_fail, ladder2, mesh2, mult, S2)
         else:

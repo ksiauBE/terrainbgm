@@ -24,9 +24,36 @@ python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev,fast]"   # fast = op
   1 quality fail, 2 config/terrain error.
 - `stats config.yaml` — cell counts per region, quality histograms.
 
-Examples: `examples/flat_1km.yaml` (flat terrain) and `examples/terrain_1km.yaml`
-(STL mode, 1 km radius centered on the `terrain_final.stl` bbox center);
-generated cases are in `output/flat_1km/` and `output/terrain_1km/`.
+Examples: `examples/flat_1km.yaml` (flat terrain, legacy explicit schema) and
+`examples/terrain_1km.yaml` (STL mode, 1 km radius centered on the
+`terrain_final.stl` bbox center, simple schema); generated cases are in
+`output/flat_1km/` and `output/terrain_1km/`.
+
+### Simple config schema (annulus + z auto-derived)
+
+```yaml
+center: [x, y]
+core_half: 150        # Cartesian core half-width
+n_sectors: 24         # optional, default 24
+n_azim: 6             # azimuthal cells per sector (core_nx = n_azim*n_sectors/4)
+radius: 1000.0        # outer radius -> domain size
+annulus:              # optional
+  r1: 512.0           #   first ring radius; default: auto (clears the core square)
+  growth: 1.25        #   ring radius ratio <= 1.25; intermediate rings auto-filled
+  radial: auto        #   per-ring radial cell counts: "auto", an int, or a list
+z:
+  first: 2.0          #   first layer thickness above terrain (<= 30 m)
+  growth: 1.2         #   z-block expansion <= 1.2
+  layers: 10          #   terrain-following z blocks below the lid (default 8);
+                      #   "lid" = auto-fill up to z.top (uses terrain z max, STL bounds for stl mode)
+  top: 200.0          #   flat lid height z_top; the block between the last interface and
+                      #   z.top is the lid block (catch-all, always flat)
+smoothing: {enabled: true, iterations: 10, omega: 0.5}   # optional
+terrain: {mode: stl, stl: ../terrain_final.stl}
+```
+
+The legacy explicit form (`rings` + `n_radial_k`, `z_ladder` + `z_top`) is
+still accepted; mixing the two forms for the same section is a config error.
 
 ## Layout (M1+M2)
 
@@ -42,6 +69,11 @@ src/terrainbgm/
   adapt.py        adaptive per-node sigma (measured halving, log-smoothed
                   multiplier field, floor 0.25) + quality-gate feedback;
                   AdaptError only on negative volume / unsatisfiable ladder
+  smooth.py       optional post-generation Laplacian smoothing of the interior
+                  z interfaces (opt-in via `smoothing:` in the config);
+                  boundaries (ground / lid / outer ring) never move, surfaces
+                  are reprojected onto the ladder, and the smoothed mesh is
+                  kept only if the Jacobian gate does not get worse
   quality.py      trilinear Jacobian gate (8 corners + 8 Gauss points) + metrics
   polywriter.py   face/owner/neighbour topology, direct polyMesh emission, verifier
   iofmt.py        chunked numpy FoamFile text I/O (v2606 ASCII, %.12g)
@@ -66,10 +98,11 @@ quality gate then feeds FAIL cells back into sigma; the generator never emits
 a mesh with negative-volume cells (vertical columns: det(J) = det2D x block
 thickness, so monotonicity implies det > 0).
 
-Real-terrain 1 km case (`examples/terrain_1km.yaml`, `terrain_final.stl`
-bbox center, 1 km radius, 2 m mean core cells, 2 m first z-layer):
-123,138 points / 115,056 cells / 353,160 faces, quality gate PASS on all
-cells (det_min 2.42, det_ratio 8.95, non-ortho proxy max 40.7 deg,
-near-ground aspect 146), `check` exit 0, byte-identical on regeneration.
-First z-layer thickness: mean 2.00 m (floor 1.33 m where the monotonicity
-envelope lifts at steep spots).
+Real-terrain 1 km case (`examples/terrain_1km.yaml`, simple schema:
+`core_half: 150`, `radius: 1000`, `z: {first: 2.0, layers: 10, top: 200}`,
+smoothing on): 85,548 points / 77,616 cells / 240,696 faces, quality gate
+PASS on all cells (det_min 86.1, det_ratio max 3.32, non-ortho proxy max
+42.6 deg, near-ground aspect 31.8), `check` exit 0, byte-identical on
+regeneration. First z-layer nominal 2 m. An earlier fine-core variant
+(2 m mean core cells, z_top 400) gave 123,138 points / 115,056 cells with
+det_ratio max 7.03 after smoothing.
