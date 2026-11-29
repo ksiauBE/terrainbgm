@@ -22,8 +22,9 @@ terrain:
   mode: stl
   stl: ../terrain_final.stl
 mesh:
-  plan_smooth: 8
+  plan_smooth: 2
   plan_omega: 0.5
   slope_lift: 0.5
-  normal_blend: 0.6
-streets_file: streets_charleroi.geojson
+  normal_blend: 0.0
+  street_snap: 3.0
+streets_file: streets_charleroi_simple.geojson

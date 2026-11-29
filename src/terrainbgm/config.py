@@ -79,6 +79,9 @@ class MeshTuningConfig:
     plan_omega: float = 0.6
     slope_lift: float = 0.0
     normal_blend: float = 0.0
+    street_snap: float = 0.0  # capture radius (m): core nodes within this distance of a
+                              # street in streets_file are snapped onto it (seed strips),
+                              # then laplacian-expanded to the fixed boundary; 0 = off
 
 
 @dataclass(frozen=True)
@@ -554,6 +557,7 @@ def config_from_dict(data: dict[str, Any]) -> Config:
         plan_omega=float(md.get("plan_omega", MeshTuningConfig.plan_omega)),
         slope_lift=float(md.get("slope_lift", MeshTuningConfig.slope_lift)),
         normal_blend=float(md.get("normal_blend", MeshTuningConfig.normal_blend)),
+        street_snap=float(md.get("street_snap", MeshTuningConfig.street_snap)),
     )
     if mesh.plan_smooth < 0:
         raise ConfigError("mesh.plan_smooth must be >= 0")
@@ -563,6 +567,10 @@ def config_from_dict(data: dict[str, Any]) -> Config:
         raise ConfigError("mesh.slope_lift must be >= 0")
     if not (0.0 <= mesh.normal_blend <= 1.0):
         raise ConfigError("mesh.normal_blend must be in [0, 1]")
+    if mesh.street_snap < 0.0:
+        raise ConfigError("mesh.street_snap must be >= 0")
+    if mesh.street_snap > 0.0 and not d.get("streets_file"):
+        raise ConfigError("mesh.street_snap > 0 requires 'streets_file'")
 
     # ---- core rotation / street alignment -------------------------------------
     core_angle_deg = float(d.get("core_angle_deg"))

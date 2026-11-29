@@ -118,6 +118,17 @@ def _build(cfg_path: str):
         plan = smooth_plan_xy(plan, cfg.mesh.plan_smooth, cfg.mesh.plan_omega)
         logger.info("plan smoothed: %d points, %d cells (terrain re-sampled at moved nodes)",
                     plan.n_plan_points, plan.n_plan_cells)
+    if cfg.mesh.street_snap > 0.0:
+        from .smooth import smooth_plan_to_streets
+        from .streets import street_segments_array
+
+        p1, p2 = street_segments_array(cfg.streets_file)
+        logger.info("street snap: %d street segments from %s", p1.shape[0], cfg.streets_file)
+        plan = smooth_plan_to_streets(
+            plan, p1, p2, cfg.mesh.street_snap, cfg.mesh.plan_smooth or 6, cfg.mesh.plan_omega
+        )
+        logger.info("street-snapped plan: %d points, %d cells (terrain re-sampled at moved nodes)",
+                    plan.n_plan_points, plan.n_plan_cells)
     terrain = None
     adapt_report = None
     if cfg.terrain.mode == "stl":

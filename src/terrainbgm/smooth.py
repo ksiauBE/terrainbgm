@@ -79,6 +79,86 @@ def smooth_plan_xy(
     return dc.replace(plan, points2d=pts)
 
 
+def _cells_positive(pts2d: np.ndarray, cells: np.ndarray) -> bool:
+    """All plan quads keep CCW orientation (no folded cells)."""
+    p = pts2d[cells]
+    v01 = p[:, 1] - p[:, 0]
+    v03 = p[:, 3] - p[:, 0]
+    cross = v01[:, 0] * v03[:, 1] - v01[:, 1] * v03[:, 0]
+    return bool(np.all(cross > 0.0))
+
+
+def smooth_plan_to_streets(
+    plan: PlanLattice,
+    street_p1: np.ndarray,
+    street_p2: np.ndarray,
+    capture: float,
+    iterations: int,
+    omega: float,
+) -> PlanLattice:
+    """Seed quad strips on streets and expand outward to the core boundary.
+
+    Each pass Laplacian-relaxes the movable internal nodes, then attracts
+    nodes within `capture` of a street segment toward their exact projection
+    onto it (soft constraint, so the strip is pulled onto the street without
+    collapsing: hard-pinning a whole swath of nodes onto a line folds cells).
+    The alignment thus propagates outward from the street seeds until the
+    fixed outer boundary / core-seam frame.  The mesh stays all-hex: every
+    pass is accepted only if all plan quads keep positive orientation.
+    Returns a new PlanLattice; callers re-sample the terrain at moved nodes."""
+    import dataclasses as dc
+
+    from .streets import project_onto_streets
+
+    if iterations <= 0 or capture <= 0.0:
+        return plan
+    from .terrain import local_spacing
+
+    A = adjacency_matrix(plan)
+    movable = movable_nodes(plan)  # outer boundary never moves
+    deg = np.asarray(A.sum(axis=1)).ravel()
+    deg[deg == 0.0] = 1.0
+    dinv_a = sp.diags(1.0 / deg) @ A
+    spacing = local_spacing(plan.points2d, plan.cells)
+    pts = plan.points2d.copy()
+    om = omega
+
+    def attract(cand: np.ndarray) -> np.ndarray:
+        proj, near = project_onto_streets(cand, street_p1, street_p2, capture)
+        near = near & movable
+        if not near.any():
+            return cand
+        disp = om * (proj - cand)
+        # cap the attraction step at 0.4 x local spacing so neighbouring rows
+        # are not collapsed onto the street (keeps the strip cells healthy)
+        mag = np.linalg.norm(disp, axis=1)
+        cap = 0.4 * spacing
+        scale = np.where(near & (mag > cap), cap / np.maximum(mag, 1e-300), 1.0)
+        return np.where(near[:, None], cand + disp * scale[:, None], cand)
+
+    for it in range(iterations):
+        mean = np.asarray(dinv_a @ pts)
+        cand = np.where(movable[:, None], (1.0 - om) * pts + om * mean, pts)
+        cand = attract(cand)
+        if _cells_positive(cand, plan.cells):
+            pts = cand
+            logger.info("street-snap pass %d/%d accepted", it + 1, iterations)
+        else:
+            om *= 0.5
+            if om < 1e-3:
+                logger.info("street-snap pass %d rejected (folding), stopping", it + 1)
+                break
+            cand = np.where(movable[:, None], (1.0 - om) * pts + om * mean, pts)
+            cand = attract(cand)
+            if _cells_positive(cand, plan.cells):
+                pts = cand
+            else:
+                break
+    n_moved = int((~np.all(pts == plan.points2d, axis=1)).sum())
+    logger.info("street-snap done: %d/%d plan nodes moved (capture=%.3g m)", n_moved, plan.n_plan_points, capture)
+    return dc.replace(plan, points2d=pts)
+
+
 def laplacian_smooth(
     B: np.ndarray,
     A: sp.csr_matrix,

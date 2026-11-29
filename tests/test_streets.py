@@ -159,3 +159,120 @@ def test_rotated_end_to_end_passes_gate(tmp_path):
     # ground still exactly on terrain
     n_plan = plan.n_plan_points
     assert np.allclose(mesh.points[:n_plan, 2], tf.z_ground)
+
+
+# ---------------------------------------------------------------------------
+# street-seeded quad strips: smooth_plan_to_streets
+# ---------------------------------------------------------------------------
+
+import numpy as np  # noqa: E402
+
+from terrainbgm.smooth import smooth_plan_to_streets  # noqa: E402
+from terrainbgm.streets import project_onto_streets, street_segments_array  # noqa: E402
+from terrainbgm.lattice import movable_nodes, outer_boundary_nodes  # noqa: E402
+
+
+def _street_file(tmp_path, lines) -> Path:
+    import json as _json
+
+    p = tmp_path / "streets.geojson"
+    p.write_text(_json.dumps({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"highway": "residential"},
+         "geometry": {"type": "LineString", "coordinates": ln}} for ln in lines]}))
+    return p
+
+
+def test_project_onto_streets_exact():
+    p1 = np.array([[0.0, 0.0], [10.0, 0.0]])
+    p2 = np.array([[10.0, 0.0], [10.0, 8.0]])
+    xy = np.array([[5.0, 3.0], [5.0, -1.0], [50.0, 50.0]])
+    snapped, fixed = project_onto_streets(xy, p1, p2, capture=5.0)
+    assert fixed.tolist() == [True, True, False]
+    assert np.allclose(snapped[0], [5.0, 0.0])  # onto first segment
+    assert np.allclose(snapped[1], [5.0, 0.0])  # nearer to segment 1 than the corner
+    assert np.allclose(snapped[2], xy[2])  # too far: untouched
+
+
+def test_street_seeded_strips(tmp_path):
+    # two parallel streets along the (rotated) core x direction
+    ang = 30.0
+    th = math.radians(ang)
+    u = np.array([math.cos(th), math.sin(th)])
+    v = np.array([-math.sin(th), math.cos(th)])
+    lines = []
+    for off in (-8.0, 8.0):
+        c = off * v
+        lines.append([list(c - 40 * u), list(c + 40 * u)])
+    sf = _street_file(tmp_path, lines)
+    p1, p2 = street_segments_array(sf)
+
+    cfg = small_config(core_angle_deg=ang)
+    plan = build_plan_lattice(cfg)
+
+    def seg_dist(pts):
+        out = np.full(len(pts), np.inf)
+        for a, b in zip(p1, p2):
+            ab = b - a
+            L2 = float(ab @ ab)
+            t = np.clip(((pts - a) @ ab) / L2, 0.0, 1.0)
+            proj = a + t[:, None] * ab
+            out = np.minimum(out, np.linalg.norm(pts - proj, axis=1))
+        return out
+
+    mov = movable_nodes(plan)
+    d0 = seg_dist(plan.points2d[mov])
+    snapped_plan = smooth_plan_to_streets(plan, p1, p2, capture=6.0, iterations=8, omega=0.7)
+    # topology and outer boundary unchanged
+    assert np.array_equal(snapped_plan.cells, plan.cells)
+    outer = outer_boundary_nodes(plan)
+    assert np.array_equal(snapped_plan.points2d[outer], plan.points2d[outer])
+    # nodes near streets got pulled onto them (strips seeded on streets)
+    d1 = seg_dist(snapped_plan.points2d[mov])
+    near = d0 < 6.0
+    assert near.any()
+    assert d1[near].mean() < d0[near].mean()
+    assert d1[near].min() < 0.2  # some nodes essentially on the street
+    # no folded cells, deterministic
+    from terrainbgm.smooth import _cells_positive
+
+    assert _cells_positive(snapped_plan.points2d, snapped_plan.cells)
+    again = smooth_plan_to_streets(plan, p1, p2, capture=6.0, iterations=8, omega=0.7)
+    assert np.array_equal(snapped_plan.points2d, again.points2d)
+
+
+def test_street_snap_requires_streets_file():
+    from terrainbgm.config import config_from_dict as cfd
+    from tests.conftest import SMALL_DICT
+
+    d = {k: (list(v) if isinstance(v, list) else v) for k, v in SMALL_DICT.items()}
+    d["mesh"] = {"street_snap": 10.0}
+    with pytest.raises(ConfigError):
+        cfd(d)
+    d["streets_file"] = "x.geojson"  # parse-level ok (load_config checks existence)
+    assert cfd(d).mesh.street_snap == 10.0
+
+
+def test_street_snap_end_to_end(tmp_path):
+    from terrainbgm.adapt import solve_adaptive
+    from terrainbgm.config import config_from_dict
+    from terrainbgm.quality import quality_report
+    from terrainbgm.terrain import sample_terrain
+    from tests.test_acceptance import _base_config, _stl, tanh_scarp
+
+    # synthetic street along +x through the domain
+    sf = _street_file(tmp_path, [[[-70.0, 0.0], [70.0, 0.0]]])
+    stl = _stl(Path(tmp_path), "c30b.stl", tanh_scarp(30.0, H=40.0))
+    d = _base_config(stl, z_top=40.0 + 42.944 + 30.0, core_half=18.0)
+    d["streets_file"] = str(sf)
+    d["mesh"] = {"street_snap": 6.0, "plan_smooth": 4}
+    d["quality"] = {"nonortho_proxy_max": 80.0, "det_ratio_max": 30.0}  # snap distorts a few cells by design
+    cfg = config_from_dict(d)
+    plan = build_plan_lattice(cfg)
+    p1, p2 = street_segments_array(cfg.streets_file)
+    plan = smooth_plan_to_streets(plan, p1, p2, cfg.mesh.street_snap, 4, 0.7)
+    tf = sample_terrain(stl, plan)
+    ladder, mesh, rep = solve_adaptive(cfg, plan, tf)
+    qr = quality_report(mesh, cfg)
+    assert qr.n_fail == 0 and float(qr.det_min.min()) > 0
+    # nodes near the y=0 street inside the core got pulled onto it
+    assert (np.abs(plan.points2d[:, 1]) < 0.2).any()

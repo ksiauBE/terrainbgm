@@ -111,3 +111,91 @@ def dominant_street_angle(
 def streets_angle_from_file(path: str | Path) -> float:
     """Load a streets file and return its dominant angle in [0, 90) deg."""
     return dominant_street_angle(load_street_segments(path))
+
+
+def street_segments_array(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """All street segments as (N,2) endpoint arrays (in the file's CRS)."""
+    segs = load_street_segments(path)
+    p1 = np.array([a for a, _ in segs], dtype=np.float64)
+    p2 = np.array([b for _, b in segs], dtype=np.float64)
+    return p1, p2
+
+
+def project_onto_streets(
+    xy: np.ndarray,
+    p1: np.ndarray,
+    p2: np.ndarray,
+    capture: float,
+    k: int = 12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project plan nodes onto the nearest street segment when within
+    `capture` meters.  Returns (snapped_xy, constrained_mask): constrained
+    nodes slide exactly onto their nearest street point (seed strips), all
+    other nodes are returned unchanged."""
+    from scipy.spatial import cKDTree
+
+    xy = np.asarray(xy, dtype=np.float64)
+    ends = np.vstack([p1, p2])
+    tree = cKDTree(ends)
+    # map endpoint index -> segment ids touching it
+    seg_at: dict[int, list[int]] = {}
+    for i in range(p1.shape[0]):
+        seg_at.setdefault(i, []).append(i)
+        seg_at.setdefault(p1.shape[0] + i, []).append(i)
+    dist, idx = tree.query(xy, k=min(k, ends.shape[0]))
+    dist = np.atleast_1d(dist)
+    idx = np.atleast_2d(idx)
+    snapped = xy.copy()
+    fixed = np.zeros(xy.shape[0], dtype=bool)
+    for n in range(xy.shape[0]):
+        best_d = capture
+        best_pt = None
+        cand_segs = []
+        for e in np.atleast_1d(idx[n]):
+            cand_segs.extend(seg_at.get(int(e), ()))
+        for si in set(cand_segs):
+            a = p1[si]
+            b = p2[si]
+            ab = b - a
+            L2 = float(ab @ ab)
+            if L2 <= 0.0:
+                continue
+            t = float(np.clip(((xy[n] - a) @ ab) / L2, 0.0, 1.0))
+            proj = a + t * ab
+            d = float(np.linalg.norm(xy[n] - proj))
+            if d < best_d:
+                best_d = d
+                best_pt = proj
+        if best_pt is not None:
+            snapped[n] = best_pt
+            fixed[n] = True
+    return snapped, fixed
+
+
+def simplify_extreme_points(segments: list) -> list:
+    """Reduce each street polyline to the straight segment between its
+    extreme points (first and last vertex).  Input: list of polylines (lists
+    of [x, y]); output: list of ((x1,y1),(x2,y2)) segments."""
+    import json as _json  # noqa: F401  (kept for symmetry; not needed)
+
+    out = []
+    for line in segments:
+        pts = [(float(c[0]), float(c[1])) for c in line]
+        if len(pts) >= 2 and pts[0] != pts[-1]:
+            out.append((pts[0], pts[-1]))
+    return out
+
+
+def load_street_polylines(path: str | Path) -> list:
+    """Load a streets GeoJSON as a list of polylines (lists of [x, y])."""
+    import json
+
+    d = json.loads(Path(path).read_text())
+    polys = []
+    for f in d.get("features", []):
+        g = f.get("geometry") or {}
+        if g.get("type") == "LineString":
+            polys.append(g["coordinates"])
+        elif g.get("type") == "MultiLineString":
+            polys.extend(g["coordinates"])
+    return polys
