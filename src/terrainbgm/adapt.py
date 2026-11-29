@@ -39,6 +39,7 @@ from .surfaces import (
     base_sigma,
     check_monotonicity,
     enforce_monotonicity,
+    interface_offsets,
     min_thickness as ladder_min_thickness,
     nominal_thicknesses,
 )
@@ -101,17 +102,17 @@ def adapt_monotonicity(
 
     spacing = _smooth(terrain.spacing, xy, terrain.spacing)
     slope_s = _smooth(terrain.slope, xy, terrain.spacing)
+    off = interface_offsets(cfg, slope_s)  # (n_z-1, P) per-node offsets
     base = base_sigma(cfg, spacing)
-    h = [0.0] + list(cfg.z_ladder)
     for k in range(1, n_z):
-        dh = h[k] - h[k - 1]
-        cap = (dh - min_t) / (SLOPE_CAP_FACTOR * np.maximum(slope_s, 1e-6) + 1e-9)
+        dh_k = off[k - 1] - (off[k - 2] if k >= 2 else 0.0)  # per-node thickness t_k
+        cap = (dh_k - min_t) / (SLOPE_CAP_FACTOR * np.maximum(slope_s, 1e-6) + 1e-9)
         base[k] = np.minimum(base[k], np.maximum(cap, 0.05 * spacing))
 
     sigma_mult = np.ones((n_z + 1, n_plan), dtype=np.float64)
     S = [z_ground]
     for k in range(1, n_z):
-        dh = h[k] - h[k - 1]
+        dh = off[k - 1] - (off[k - 2] if k >= 2 else 0.0)  # per-node nominal thickness
         Sk = gaussian_lowpass(xy, z_ground, base[k])
         n_viol_prev = None
         for _attempt in range(max_iter):
@@ -141,7 +142,7 @@ def adapt_monotonicity(
         B = np.empty((n_z + 1, n_plan))
         B[0] = S_list[0]
         for k in range(1, n_z):
-            B[k] = S_list[k] + cfg.z_ladder[k - 1]
+            B[k] = S_list[k] + off[k - 1]
         B[n_z] = cfg.z_top
         try:
             Badj, lifted = enforce_monotonicity(B, min_t, cfg.z_top)
@@ -177,12 +178,14 @@ def solve_adaptive(
     n_z = cfg.n_z
     ladder, min_t, base, sigma_mult = adapt_monotonicity(cfg, plan, terrain, max_iter)
     S = list(ladder.S)
+    slope_s = _smooth(terrain.slope, xy, terrain.spacing)
+    off = interface_offsets(cfg, slope_s)
 
     def assemble(S_list, mult):
         B = np.empty((n_z + 1, n_plan))
         B[0] = S_list[0]
         for k in range(1, n_z):
-            B[k] = S_list[k] + cfg.z_ladder[k - 1]
+            B[k] = S_list[k] + off[k - 1]
         B[n_z] = cfg.z_top
         Badj, lifted = enforce_monotonicity(B, min_t, cfg.z_top)
         return SurfaceLadder(S=np.array(S_list), B=Badj, sigma=base * mult, sigma_mult=mult), lifted

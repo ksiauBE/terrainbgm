@@ -280,6 +280,26 @@ def lowpass_heights(
     return gaussian_lowpass(xy, z, sigma_factor * np.asarray(spacing, dtype=np.float64))
 
 
+def gradient(xy: np.ndarray, z: np.ndarray, plan_cells: np.ndarray) -> np.ndarray:
+    """grad z per node, shape (P, 2), from a least-squares plane over the
+    node's plan-cell neighborhood (same fit as slope_magnitude)."""
+    nbr: list[set[int]] = [set() for _ in range(xy.shape[0])]
+    for cell in plan_cells:
+        for a in cell:
+            nbr[a].update(int(c) for c in cell)
+    grad = np.zeros((xy.shape[0], 2))
+    for i in range(xy.shape[0]):
+        ids = np.array(sorted(nbr[i] | {i}), dtype=np.int64)
+        dx = xy[ids, 0] - xy[i, 0]
+        dy = xy[ids, 1] - xy[i, 1]
+        A = np.column_stack([dx, dy, np.ones_like(dx)])
+        if len(ids) >= 3:
+            coef, *_ = np.linalg.lstsq(A, z[ids] - z[i], rcond=None)
+            grad[i, 0] = coef[0]
+            grad[i, 1] = coef[1]
+    return grad
+
+
 def slope_magnitude(xy: np.ndarray, z: np.ndarray, plan_cells: np.ndarray) -> np.ndarray:
     """|grad z| per node from a least-squares plane over the node's plan-cell
     neighborhood."""

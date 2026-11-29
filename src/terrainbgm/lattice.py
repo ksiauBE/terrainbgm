@@ -82,6 +82,38 @@ class PlanLattice:
         return int(self.cells.shape[0])
 
 
+def adjacency_matrix(plan: "PlanLattice"):
+    """Symmetric 0/1 node-adjacency from shared plan-cell edges (CSR)."""
+    import scipy.sparse as sp
+
+    n = plan.n_plan_points
+    rows: list[int] = []
+    cols: list[int] = []
+    for cell in plan.cells:
+        a, b, c, d = (int(v) for v in cell)
+        for u, v in ((a, b), (b, c), (c, d), (d, a)):
+            rows.append(u)
+            cols.append(v)
+            rows.append(v)
+            cols.append(u)
+    data = np.ones(len(rows), dtype=np.float64)
+    return sp.csr_matrix((data, (rows, cols)), shape=(n, n))
+
+
+def outer_boundary_nodes(plan: "PlanLattice") -> np.ndarray:
+    """Sorted plan ids of the nodes on the outermost ring arc (the domain
+    boundary in plan view)."""
+    return np.unique(np.asarray(plan.bnd[-1], dtype=np.int64))
+
+
+def movable_nodes(plan: "PlanLattice") -> np.ndarray:
+    """Boolean mask of internal plan nodes (everything except the outer ring
+    arc)."""
+    movable = np.ones(plan.n_plan_points, dtype=bool)
+    movable[outer_boundary_nodes(plan)] = False
+    return movable
+
+
 @dataclass(frozen=True)
 class MeshData:
     """Full 3-D mesh: deduplicated points + hex cells (OpenFOAM local order).

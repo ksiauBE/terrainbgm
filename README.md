@@ -48,7 +48,18 @@ z:
                       #   "lid" = auto-fill up to z.top (uses terrain z max, STL bounds for stl mode)
   top: 200.0          #   flat lid height z_top; the block between the last interface and
                       #   z.top is the lid block (catch-all, always flat)
-smoothing: {enabled: true, iterations: 10, omega: 0.5}   # optional
+smoothing: {enabled: true, iterations: 10, omega: 0.5}   # optional z-interface smoothing
+mesh:                 # optional mesh-shape tuning (defaults off)
+  plan_smooth: 8      #   laplacian passes on interior plan nodes -> organic core->annulus
+                      #   transition (turbomachinery-style); outer boundary never moves,
+                      #   terrain is re-sampled at the moved nodes; mesh stays all-hex
+  plan_omega: 0.7
+  slope_lift: 0.5     #   push upper z layers up where slope squeezes them:
+                      #   h_k = z_ladder[k-1]*(1 + slope_lift*slope) for k >= 2
+                      #   (first z layer keeps its nominal thickness)
+  normal_blend: 0.8   #   columns follow the ground-surface normal near the ground,
+                      #   blending back to vertical at the lid (xy shift capped at
+                      #   half a local cell so cells cannot fold)
 terrain: {mode: stl, stl: ../terrain_final.stl}
 ```
 
@@ -99,10 +110,11 @@ a mesh with negative-volume cells (vertical columns: det(J) = det2D x block
 thickness, so monotonicity implies det > 0).
 
 Real-terrain 1 km case (`examples/terrain_1km.yaml`, simple schema:
-`core_half: 150`, `radius: 1000`, `z: {first: 2.0, layers: 10, top: 200}`,
-smoothing on): 85,548 points / 77,616 cells / 240,696 faces, quality gate
-PASS on all cells (det_min 86.1, det_ratio max 3.32, non-ortho proxy max
-42.6 deg, near-ground aspect 31.8), `check` exit 0, byte-identical on
-regeneration. First z-layer nominal 2 m. An earlier fine-core variant
-(2 m mean core cells, z_top 400) gave 123,138 points / 115,056 cells with
-det_ratio max 7.03 after smoothing.
+`core_half: 150`, `radius: 1000`, `z: {first: 2.0, layers: lid, top: 400}`,
+smoothing + full mesh tuning on): 135,451 points / 127,008 cells /
+389,376 faces, quality gate PASS (FAIL 0, WARN 7; det_min 56.2, det_ratio
+max 8.80, non-ortho proxy max 64.7 deg, near-ground aspect 31.9), `check`
+exit 0, byte-identical on regeneration. First z-layer nominal 2 m
+(untouched by smoothing). Earlier variants: without mesh tuning
+85,548 pts / 77,616 cells (non-ortho 42.6 deg); fine 2 m core, z_top 400:
+123,138 pts / 115,056 cells.

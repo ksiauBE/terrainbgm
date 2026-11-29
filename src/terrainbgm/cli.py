@@ -110,6 +110,14 @@ def _build(cfg_path: str):
                 cfg.core_nx, cfg.core_ny, cfg.n_sectors, cfg.n_azim, cfg.n_rings)
     plan = build_plan_lattice(cfg)
     logger.info("plan lattice: %d points, %d cells", plan.n_plan_points, plan.n_plan_cells)
+    if cfg.mesh.plan_smooth > 0:
+        from .smooth import smooth_plan_xy
+
+        logger.info("plan smoothing: %d laplacian passes, omega=%.3g (organic core->annulus transition)",
+                    cfg.mesh.plan_smooth, cfg.mesh.plan_omega)
+        plan = smooth_plan_xy(plan, cfg.mesh.plan_smooth, cfg.mesh.plan_omega)
+        logger.info("plan smoothed: %d points, %d cells (terrain re-sampled at moved nodes)",
+                    plan.n_plan_points, plan.n_plan_cells)
     terrain = None
     adapt_report = None
     if cfg.terrain.mode == "stl":

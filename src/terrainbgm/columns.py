@@ -84,6 +84,29 @@ def build_mesh(
     # points: level-major, point id = level * n_plan + plan_id; z per point
     # comes from the per-node interface B[level, plan_id]
     xy = np.tile(plan.points2d, (n_z + 1, 1))
+    blend = cfg.mesh.normal_blend
+    if blend > 0.0:
+        # tilt the columns toward the ground-surface normal near the ground,
+        # blending back to vertical at the lid: xy offset at level k is
+        # -blend * (1 - h/H) * h * grad(z_ground), with h = B_k - B_0 and
+        # H = z_top - B_0.  Level 0 (h=0) and the lid (w=0) never move, and
+        # outer-boundary nodes stay fixed so the domain bounds are preserved.
+        from .lattice import outer_boundary_nodes
+        from .terrain import gradient, local_spacing
+
+        g = gradient(plan.points2d, z_ground, plan.cells)  # (P, 2)
+        sp_loc = local_spacing(plan.points2d, plan.cells)  # (P,)
+        H = (cfg.z_top - B[0])[None, :]  # (1, P)
+        h = B - B[0][None, :]  # (K+1, P)
+        w = blend * np.clip(1.0 - h / H, 0.0, 1.0)  # (K+1, P)
+        off = -w[:, :, None] * h[:, :, None] * g[None, :, :]  # (K+1, P, 2)
+        # cap the xy shift at half a local cell so cells can never fold over
+        mag = np.linalg.norm(off, axis=2)  # (K+1, P)
+        cap = 0.5 * sp_loc[None, :]
+        scale = np.where(mag > cap, cap / np.maximum(mag, 1e-300), 1.0)
+        off = off * scale[:, :, None]
+        off[:, outer_boundary_nodes(plan), :] = 0.0
+        xy = xy + off.reshape(-1, 2)
     points = np.column_stack([xy, B.reshape(-1)]).astype(np.float64)
 
     # cells: column-major by lattice position; cell = plan_cell * n_z + zblock

@@ -1,26 +1,28 @@
-# Real-terrain 1 km background mesh (simple schema).
-# Annular section and axial ladder are derived from the few knobs below;
-# the legacy explicit form (rings/n_radial_k/z_ladder) is still accepted.
-center: [-28.14535, 119.6424]   # bbox center of terrain_final.stl
-core_half: 150                  # Cartesian core half-width (m)
-n_sectors: 24                   # 15 deg sectors
-n_azim: 6                       # azimuthal cells per sector
-radius: 1000.0                  # outer radius (m) -> 1 km domain
+center:
+- -28.14535
+- 119.6424
+core_half: 150
+n_sectors: 24
+n_azim: 6
+radius: 1000.0
 annulus:
-  r1: 512.227407                # first ring radius (>= sqrt(2)*core_half); default: auto
-  growth: 1.25                  # ring radius growth ratio (<= 1.25); intermediate rings auto-filled
-  radial: auto                  # per-ring radial cell counts: "auto" (roughly square cells), int, or list
+  r1: 512.227407
+  growth: 1.25
+  radial: auto
 z:
-  first: 2.0                    # first layer thickness above terrain (m, <= 30)
-  growth: 1.2                   # z-block expansion (<= 1.2)
-  layers: lid                    # terrain-following z blocks below the lid; use "lid" to
-                                # auto-fill all the way up to z.top (reserving lid clearance)
-  top: 400.0                    # flat lid height z_top (m); the top block between the last
-                                # interface and z.top is the lid block (catch-all)
+  first: 2.0
+  growth: 1.2
+  layers: lid
+  top: 400.0
 smoothing:
-  enabled: true                 # post-generation Laplacian smoothing of interior interfaces
+  enabled: true
   iterations: 10
   omega: 0.5
 terrain:
   mode: stl
   stl: ../terrain_final.stl
+mesh:
+  plan_smooth: 8
+  plan_omega: 0.5
+  slope_lift: 0.5
+  normal_blend: 0.6

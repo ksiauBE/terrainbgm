@@ -34,7 +34,13 @@ logger = logging.getLogger("terrainbgm.smooth")
 
 from .columns import build_mesh
 from .config import Config
-from .lattice import MeshData, PlanLattice
+from .lattice import (
+    MeshData,
+    PlanLattice,
+    adjacency_matrix,
+    movable_nodes,
+    outer_boundary_nodes,
+)
 from .quality import quality_report
 from .surfaces import (
     SurfaceLadder,
@@ -44,34 +50,33 @@ from .surfaces import (
 from .terrain import TerrainField
 
 
-def adjacency_matrix(plan: PlanLattice) -> sp.csr_matrix:
-    """Symmetric 0/1 node-adjacency from shared plan-cell edges (CSR)."""
-    n = plan.n_plan_points
-    rows: list[int] = []
-    cols: list[int] = []
-    for cell in plan.cells:
-        a, b, c, d = (int(v) for v in cell)
-        for u, v in ((a, b), (b, c), (c, d), (d, a)):
-            rows.append(u)
-            cols.append(v)
-            rows.append(v)
-            cols.append(u)
-    data = np.ones(len(rows), dtype=np.float64)
-    return sp.csr_matrix((data, (rows, cols)), shape=(n, n))
+def smooth_plan_xy(
+    plan: PlanLattice,
+    iterations: int,
+    omega: float,
+) -> PlanLattice:
+    """Laplacian-smooth the interior plan nodes in xy (organic, turbomachinery-
+    style core->annulus transition instead of straight grid lines at the
+    square seam).  Outer-boundary nodes never move (domain bounds preserved);
+    topology is unchanged, so the mesh stays fully hexahedral, just
+    unstructured.  Callers must re-sample the terrain at the moved nodes
+    (reprojection onto the surface).  Returns a new PlanLattice."""
+    import dataclasses as dc
 
-
-def outer_boundary_nodes(plan: PlanLattice) -> np.ndarray:
-    """Sorted plan ids of the nodes on the outermost ring arc (the domain
-    boundary in plan view)."""
-    return np.unique(np.asarray(plan.bnd[-1], dtype=np.int64))
-
-
-def movable_nodes(plan: PlanLattice) -> np.ndarray:
-    """Boolean mask of internal plan nodes (everything except the outer ring
-    arc).  Ground/lid levels are excluded separately in laplacian_smooth."""
-    movable = np.ones(plan.n_plan_points, dtype=bool)
-    movable[outer_boundary_nodes(plan)] = False
-    return movable
+    if iterations <= 0:
+        return plan
+    A = adjacency_matrix(plan)
+    movable = movable_nodes(plan)
+    deg = np.asarray(A.sum(axis=1)).ravel()
+    deg[deg == 0.0] = 1.0
+    dinv_a = sp.diags(1.0 / deg) @ A
+    pts = plan.points2d.copy()
+    for it in range(iterations):
+        mean = np.asarray(dinv_a @ pts).copy()
+        upd = (1.0 - omega) * pts + omega * mean
+        pts = np.where(movable[:, None], upd, pts)
+        logger.info("plan laplacian pass %d/%d done", it + 1, iterations)
+    return dc.replace(plan, points2d=pts)
 
 
 def laplacian_smooth(
@@ -89,16 +94,19 @@ def laplacian_smooth(
     """
     out = B.copy()
     K = B.shape[0] - 1
-    if K < 2 or iterations <= 0:
+    # smooth levels 2..K-1 only: level 0 is the ground (exact terrain) and
+    # level 1 is the first z layer, whose thickness must not be changed by
+    # smoothing (SPEC-invariant near-ground layer)
+    if K < 3 or iterations <= 0:
         return out
     deg = np.asarray(A.sum(axis=1)).ravel()
     deg[deg == 0.0] = 1.0
     dinv_a = sp.diags(1.0 / deg) @ A
     for it in range(iterations):
-        mean = np.asarray(dinv_a @ out[1:K].T).T  # (K-1, P) neighbor means
-        upd = (1.0 - omega) * out[1:K] + omega * mean
-        out[1:K] = np.where(movable[None, :], upd, out[1:K])
-        logger.info("laplacian pass %d/%d done", it + 1, iterations)
+        mean = np.asarray(dinv_a @ out[2:K].T).T  # (K-2, P) neighbor means
+        upd = (1.0 - omega) * out[2:K] + omega * mean
+        out[2:K] = np.where(movable[None, :], upd, out[2:K])
+        logger.info("laplacian pass %d/%d done (levels 2..%d)", it + 1, iterations, K - 1)
     return out
 
 
@@ -128,6 +136,13 @@ def _key(rep) -> tuple:
     metrics (smoothing aims at the overall distribution, not the single worst
     cell; the worst cell is still bounded by the gate via n_fail)."""
     return (rep.n_fail, float(rep.det_ratio.mean()) + float(rep.nonortho_deg.mean()))
+
+
+def ladder_off(cfg: Config, k: int) -> float:
+    """Nominal offset of level k (level 1 = z_ladder[0]; slope_lift applies
+    from level 2 up — reprojection here uses the flat nominal, the per-node
+    slope lift stays inside B)."""
+    return cfg.z_ladder[k - 1]
 
 
 def smooth_mesh(
@@ -166,7 +181,7 @@ def smooth_mesh(
     S = ladder.S.copy()
     S[0] = terrain.z_ground
     for k in range(1, cfg.n_z):
-        S[k] = Badj[k] - cfg.z_ladder[k - 1]
+        S[k] = Badj[k] - ladder_off(cfg, k)
     lad2 = SurfaceLadder(S=S, B=Badj, sigma=ladder.sigma, sigma_mult=ladder.sigma_mult)
     mesh2 = build_mesh(cfg, plan=plan, terrain=terrain, ladder=lad2)
     rep2 = quality_report(mesh2, cfg)

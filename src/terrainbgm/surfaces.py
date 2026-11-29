@@ -93,6 +93,23 @@ class SurfaceLadder:
         return int(self.B.shape[0])
 
 
+def interface_offsets(cfg: Config, slope: np.ndarray) -> np.ndarray:
+    """Per-node interface offsets h_k(n), shape (n_z-1, P), for levels k=1..K-1.
+
+    Level 1 keeps the nominal first-layer thickness z_ladder[0] (the first
+    z layer is never lifted); higher levels are pushed up in steep terrain:
+    h_k(n) = z_ladder[k-1] * (1 + slope_lift * slope(n)) for k >= 2.
+    """
+    n_z = cfg.n_z
+    P = slope.shape[0]
+    off = np.empty((n_z - 1, P))
+    off[0] = cfg.z_ladder[0]
+    lift = cfg.mesh.slope_lift
+    for k in range(2, n_z):
+        off[k - 1] = cfg.z_ladder[k - 1] * (1.0 + lift * slope)
+    return off
+
+
 def build_ladder(
     cfg: Config,
     plan: PlanLattice,
@@ -114,10 +131,13 @@ def build_ladder(
     for k in range(1, n_z):
         S[k] = gaussian_lowpass(xy, z_ground, sigma[k])
     S[n_z] = cfg.z_top  # placeholder; lid handled via B
+    from .terrain import slope_magnitude
+
+    off = interface_offsets(cfg, slope_magnitude(xy, z_ground, plan.cells))
     B = np.empty((n_z + 1, n_plan), dtype=np.float64)
     B[0] = S[0]
     for k in range(1, n_z):
-        B[k] = S[k] + cfg.z_ladder[k - 1]
+        B[k] = S[k] + off[k - 1]
     B[n_z] = cfg.z_top
     return SurfaceLadder(S=S, B=B, sigma=sigma, sigma_mult=sigma_mult)
 

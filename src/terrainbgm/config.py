@@ -58,6 +58,30 @@ class SmoothingConfig:
 
 
 @dataclass(frozen=True)
+class MeshTuningConfig:
+    """Optional mesh-shape tuning (all default to current behavior).
+
+    plan_smooth: Laplacian passes on interior plan nodes (smoother
+        core->annulus transition; outer boundary nodes never move; terrain
+        is re-sampled at the moved nodes).  The mesh stays fully hexahedral,
+        just no longer structured.
+    plan_omega: under-relaxation for the plan smoothing.
+    slope_lift: extra interface offset in steep terrain,
+        h_k(n) = z_ladder[k-1] * (1 + slope_lift * slope(n)) for k >= 2
+        (level 1 / first layer keeps its nominal thickness).  Pushes the
+        upper layers up in Z where the slope squeezes them.
+    normal_blend: 0 = straight-z columns; 1 = columns follow the ground
+        surface normal at ground level, blending back to vertical at the
+        lid.  Node xy offset at level k: -blend*(1-h/H)*h*grad(z_ground).
+    """
+
+    plan_smooth: int = 0
+    plan_omega: float = 0.6
+    slope_lift: float = 0.0
+    normal_blend: float = 0.0
+
+
+@dataclass(frozen=True)
 class Config:
     center: tuple[float, float]
     core_half: float
@@ -75,6 +99,7 @@ class Config:
     terrain: TerrainConfig = TerrainConfig()
     quality: QualityConfig = QualityConfig()
     smoothing: SmoothingConfig = SmoothingConfig()
+    mesh: MeshTuningConfig = MeshTuningConfig()
 
     # ---- derived quantities -------------------------------------------------
     @property
@@ -124,6 +149,7 @@ _DEFAULTS: dict[str, Any] = {
     "terrain": {"mode": "flat", "z": 0.0},
     "quality": {},
     "smoothing": {},
+    "mesh": {},
 }
 
 
@@ -498,6 +524,25 @@ def config_from_dict(data: dict[str, Any]) -> Config:
     if not (0.0 < smoothing.omega <= 1.0):
         raise ConfigError("smoothing.omega must be in (0, 1]")
 
+    # ---- optional mesh-shape tuning ------------------------------------------
+    md = d.get("mesh") or {}
+    if not isinstance(md, dict):
+        raise ConfigError("'mesh' must be a mapping")
+    mesh = MeshTuningConfig(
+        plan_smooth=int(md.get("plan_smooth", MeshTuningConfig.plan_smooth)),
+        plan_omega=float(md.get("plan_omega", MeshTuningConfig.plan_omega)),
+        slope_lift=float(md.get("slope_lift", MeshTuningConfig.slope_lift)),
+        normal_blend=float(md.get("normal_blend", MeshTuningConfig.normal_blend)),
+    )
+    if mesh.plan_smooth < 0:
+        raise ConfigError("mesh.plan_smooth must be >= 0")
+    if not (0.0 < mesh.plan_omega <= 1.0):
+        raise ConfigError("mesh.plan_omega must be in (0, 1]")
+    if mesh.slope_lift < 0.0:
+        raise ConfigError("mesh.slope_lift must be >= 0")
+    if not (0.0 <= mesh.normal_blend <= 1.0):
+        raise ConfigError("mesh.normal_blend must be in [0, 1]")
+
     return Config(
         center=center,
         core_half=core_half,
@@ -515,4 +560,5 @@ def config_from_dict(data: dict[str, Any]) -> Config:
         terrain=terrain,
         quality=quality,
         smoothing=smoothing,
+        mesh=mesh,
     )
