@@ -20,6 +20,9 @@ dev = ["pytest"]
 # rtree accelerates trimesh ray casting (~4x on a 527k-triangle STL); without
 # it the bundled pure-numpy ray caster is used, so this extra is optional.
 fast = ["rtree"]
+# Shewchuk's Triangle for the CDT-based 2-D street-aligned core mesher
+# (src/terrainbgm/cdt.py); without it that module is unused.
+cdt = ["triangle"]
 
 [project.scripts]
 terrainbgm = "terrainbgm.cli:main"
