@@ -12,6 +12,7 @@ from terrainbgm.strips import (
     mesh_core_strips,
     street_strips,
     FrontMesh,
+    _edge_components,
 )
 from terrainbgm.streets import simplify_extreme_points
 
@@ -78,6 +79,8 @@ def test_mesh_core_strips_synthetic():
     q = pts[quads]
     straddle = (q[:, :, 1].min(axis=1) < -5.0) & (q[:, :, 1].max(axis=1) > -5.0)
     assert straddle.any()
+    # fully edge-connected mesh
+    assert _edge_components(quads).max() == 0
 
 
 def test_mesh_core_strips_real_data(tmp_path):
@@ -97,5 +100,7 @@ def test_mesh_core_strips_real_data(tmp_path):
         - (q[:, 2, 1] - q[:, 0, 1]) * (q[:, 3, 0] - q[:, 1, 0])
     )
     assert area.min() > 1.0
+    # fully edge-connected single component
+    assert _edge_components(quads).max() == 0
     # coverage: total quad area within 2x of the core square area
     assert area.sum() < 2.0 * 4 * 150.0**2

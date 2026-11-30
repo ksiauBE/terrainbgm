@@ -304,8 +304,8 @@ def smooth_quads(
     mov = ~fixed
     pts = points.copy()
 
-    def positive(P):
-        # every quad strictly convex CCW: all four corner crosses > 0
+    def n_convex(P):
+        # number of strictly convex CCW quads (all four corner crosses > 0)
         q = P[quads]
         ok = np.ones(len(quads), dtype=bool)
         for k in range(4):
@@ -314,17 +314,195 @@ def smooth_quads(
             p2 = q[:, (k + 2) % 4]
             cr = (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p1[:, 1] - p0[:, 1]) * (p2[:, 0] - p0[:, 0])
             ok &= cr > 0
-        return bool(np.all(ok))
+        return int(ok.sum())
 
+    base = n_convex(pts)
     for _ in range(iterations):
         mean = np.asarray(dinv @ pts)
         cand = np.where(mov[:, None], (1 - omega) * pts + omega * mean, pts)
-        if positive(cand):
+        nc = n_convex(cand)
+        if nc >= base:  # accept only if no quad loses convexity
             pts = cand
+            base = nc
         else:
             break
     return pts
 
+
+
+def _quad_convex_ccw(pts: np.ndarray, a: int, b: int, c: int, d: int) -> bool:
+    """Strictly convex CCW quad test (all four corner crosses > 0)."""
+    q = pts[[a, b, c, d]]
+    for k in range(4):
+        p0, p1, p2 = q[k], q[(k + 1) % 4], q[(k + 2) % 4]
+        if (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]) <= 0:
+            return False
+    return True
+
+
+def _quad_area(pts: np.ndarray, a: int, b: int, c: int, d: int) -> float:
+    pa, pb, pc, pd = pts[a], pts[b], pts[c], pts[d]
+    return 0.5 * abs((pc[0] - pa[0]) * (pd[1] - pb[1]) - (pc[1] - pa[1]) * (pd[0] - pb[0]))
+
+
+def weld_nodes(
+    pts: np.ndarray,
+    quads: np.ndarray,
+    fixed: np.ndarray,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Merge nodes closer than tol (union-find over KD-tree pairs); the
+    representative of each cluster is a fixed node when present (keeps the
+    boundary exact), else the lowest id.  Degenerate quads are dropped.
+    Returns compacted (pts, quads, fixed)."""
+    from scipy.spatial import cKDTree
+
+    n = len(pts)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    tree = cKDTree(pts)
+    for i, j in tree.query_pairs(tol):
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[max(ri, rj)] = min(ri, rj)
+    roots = np.array([find(i) for i in range(n)])
+    # prefer a fixed member as cluster representative
+    for i in range(n):
+        if fixed[i]:
+            r = find(i)
+            # make i the root of its cluster
+            if r != i:
+                parent[r] = i
+                parent[i] = i
+    root_of = np.array([find(i) for i in range(n)])
+    uniq = sorted(set(root_of.tolist()))
+    newid = {r: k for k, r in enumerate(uniq)}
+    remap = np.array([newid[r] for r in root_of], dtype=np.int64)
+    new_pts = pts[uniq]
+    new_fixed = fixed[uniq]
+    new_quads = []
+    for q in quads:
+        r = remap[q]
+        if (r >= 0).all() and len(set(r.tolist())) == 4:
+            if _quad_area(new_pts, *r) > 1e-9:  # drop only degenerate
+                new_quads.append(tuple(int(x) for x in r))
+    return new_pts, np.asarray(new_quads, dtype=np.int64).reshape(-1, 4), new_fixed
+
+
+def _boundary_edges(quads: np.ndarray) -> np.ndarray:
+    """Edges belonging to exactly one quad, as (M, 2) node pairs."""
+    from collections import Counter
+
+    cnt = Counter()
+    for a, b, c, d in quads:
+        for u, v in ((a, b), (b, c), (c, d), (d, a)):
+            cnt[(min(u, v), max(u, v))] += 1
+    return np.asarray([e for e, c in cnt.items() if c == 1], dtype=np.int64)
+
+
+def _edge_components(quads: np.ndarray) -> np.ndarray:
+    """Edge-adjacency connected-component label per quad."""
+    import scipy.sparse as sp
+    import scipy.sparse.csgraph as csg
+    from collections import defaultdict
+
+    edge2q = defaultdict(list)
+    for qi, (a, b, c, d) in enumerate(quads):
+        for u, v in ((a, b), (b, c), (c, d), (d, a)):
+            edge2q[(min(u, v), max(u, v))].append(qi)
+    qr, qc = [], []
+    for qs in edge2q.values():
+        for i in qs:
+            for j in qs:
+                if i != j:
+                    qr.append(i)
+                    qc.append(j)
+    if not qr:
+        return np.zeros(len(quads), dtype=np.int64)
+    Q = sp.csr_matrix((np.ones(len(qr)), (qr, qc)), shape=(len(quads), len(quads)))
+    _, labels = csg.connected_components(Q, directed=False)
+    return labels
+
+
+def bridge_components(
+    pts: np.ndarray,
+    quads: np.ndarray,
+    cell: float,
+    inside=None,
+    max_gap: float | None = None,
+    max_iter: int = 500,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stitch disconnected edge-components together: repeatedly find the
+    closest pair of boundary edges from different components (gap <= max_gap)
+    and add a convex quad between them.  Stops when one component remains
+    or no valid bridge is found."""
+    from scipy.spatial import cKDTree
+
+    if max_gap is None:
+        max_gap = 2.5 * cell
+    pts = pts.copy()
+    quads = [tuple(int(x) for x in q) for q in quads]
+    min_area = 0.2 * cell * cell
+    it = 0
+    while it < max_iter:
+        it += 1
+        labels = _edge_components(np.asarray(quads, dtype=np.int64))
+        nc = int(labels.max()) + 1
+        if nc <= 1:
+            break
+        be = _boundary_edges(np.asarray(quads, dtype=np.int64))
+        if len(be) == 0:
+            break
+        # outward normal per boundary edge (away from its quad centroid)
+        qarr = np.asarray(quads, dtype=np.int64)
+        cen = pts[qarr].mean(axis=1)
+        # map edge -> owning quad
+        from collections import defaultdict
+        edge2q = defaultdict(list)
+        for qi, (a, b, c, d) in enumerate(quads):
+            for u, v in ((a, b), (b, c), (c, d), (d, a)):
+                edge2q[(min(u, v), max(u, v))].append(qi)
+        mids = pts[be].mean(axis=1)  # (M,2)
+        tree = cKDTree(mids)
+        pairs = tree.query_pairs(max_gap)
+        best = None
+        for i, j in sorted(pairs, key=lambda pr: np.linalg.norm(mids[pr[0]] - mids[pr[1]])):
+            e1, e2 = be[i], be[j]
+            if labels[edge2q[tuple(sorted(e1.tolist()))][0]] == labels[edge2q[tuple(sorted(e2.tolist()))][0]]:
+                continue
+            i1, j1 = int(e1[0]), int(e1[1])
+            i2, j2 = int(e2[0]), int(e2[1])
+            # candidate stitch quads (reverse both boundary edges so the new
+            # quad lies between them); try both orientations of e2
+            for cand in ((j1, i1, i2, j2), (j1, i1, j2, i2), (i1, j1, i2, j2), (i1, j1, j2, i2)):
+                a, b, c, d = cand
+                if len({a, b, c, d}) < 4:
+                    continue
+                if not _quad_convex_ccw(pts, a, b, c, d):
+                    continue
+                if _quad_area(pts, a, b, c, d) < min_area:
+                    continue
+                mid = pts[[a, b, c, d]].mean(axis=0)
+                if inside is not None and not inside(mid):
+                    continue
+                # reject if centroid lands on an existing quad (overlap)
+                if len(cen):
+                    if float(np.linalg.norm(cen - mid, axis=1).min()) < 0.6 * cell:
+                        continue
+                best = cand
+                break
+            if best is not None:
+                break
+        if best is None:
+            break
+        quads.append(best)
+    return pts, np.asarray(quads, dtype=np.int64).reshape(-1, 4)
 
 def mesh_core_strips(
     center: tuple[float, float],
@@ -362,9 +540,12 @@ def mesh_core_strips(
     advance_front(mesh, cell, merge_tol, max_iter, inside=inside)
     leftover_close(mesh, cell)
     pts = np.asarray(mesh.points, dtype=np.float64)
-    quads = np.asarray(mesh.quads, dtype=np.int64)
+    quads = np.asarray(mesh.quads, dtype=np.int64).reshape(-1, 4)
     fixed = np.zeros(len(pts), dtype=bool)
     fixed[list(mesh.fixed)] = True
+    # weld near-coincident nodes, then stitch any disconnected islands
+    pts, quads, fixed = weld_nodes(pts, quads, fixed, merge_tol)
+    pts, quads = bridge_components(pts, quads, cell, inside=inside)
     pts = smooth_quads(pts, quads, fixed, smooth_iter, smooth_omega)
     # drop any quad that ended up non-positive (should not happen)
     q = pts[quads]
