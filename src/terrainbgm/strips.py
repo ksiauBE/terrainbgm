@@ -177,6 +177,8 @@ def advance_front(
     merge_tol: float,
     max_iter: int = 120,
     inside=None,
+    centroid_check: bool = True,
+    min_area_frac: float = 0.2,
 ) -> FrontMesh:
     """Grow one quad layer per front edge per iteration; zip fronts by
     snapping onto nearby front nodes; stop when a pass adds nothing new or
@@ -193,10 +195,16 @@ def advance_front(
         if mesh.quads:
             cq = np.asarray(mesh.points, dtype=np.float64)[np.asarray(mesh.quads)].mean(axis=1)
             ctree = cKDTree(cq)
+            eq = np.asarray(mesh.points, dtype=np.float64)[np.asarray(mesh.quads)]  # (M,4,2)
+            e_all = np.stack([eq[:, [0, 1]], eq[:, [1, 2]], eq[:, [2, 3]], eq[:, [3, 0]]], axis=1).reshape(-1, 2, 2)
+            etree = cKDTree(e_all.mean(axis=1))
+            e_all_a, e_all_b = e_all[:, 0], e_all[:, 1]
         else:
             ctree = None
+            etree = None
         new_front: list[tuple[int, int]] = []
         added = 0
+        added_quads: list[tuple[int, int, int, int]] = []  # quads added this pass
         for (i, j) in mesh.front:
             p, q = pts[i], pts[j]
             n = left_normal(p, q)
@@ -223,7 +231,7 @@ def advance_front(
                 zarea = 0.5 * abs(
                     (pc[0]-pa[0])*(pd[1]-pb[1]) - (pc[1]-pa[1])*(pd[0]-pb[0])
                 )
-                if zarea < 0.2 * cell * cell:
+                if zarea < min_area_frac * cell * cell:
                     continue
             else:
                 if inside is not None and not (inside(p2) and inside(q2)):
@@ -233,13 +241,54 @@ def advance_front(
                 i2 = front_nodes[int(ii)] if di < merge_tol else mesh.add_node(*p2)
                 j2 = front_nodes[int(jj)] if dj < merge_tol else mesh.add_node(*q2)
             # reject quads whose centroid lands on an existing quad (overlap)
-            if ctree is not None:
-                P = np.asarray(mesh.points, dtype=np.float64)  # live (nodes added this pass)
+            P = np.asarray(mesh.points, dtype=np.float64)  # live (nodes added this pass)
+            if centroid_check and ctree is not None:
                 mid = (P[i] + P[j] + P[i2] + P[j2]) / 4.0
-                if ctree.query(mid)[0] < 0.6 * cell:
+                if ctree.query(mid)[0] < 0.35 * cell:
+                    continue
+            # reject quads whose edges properly cross an existing edge
+            if etree is not None:
+                cand_e = np.stack([P[[i, j]], P[[j, j2]], P[[j2, i2]], P[[i2, i]]])
+                bad = False
+                idxs = cKDTree(cand_e.mean(axis=1)).query_ball_tree(etree, 2.5 * cell)
+                for ci, lst in enumerate(idxs):
+                    p1, p2 = cand_e[ci]
+                    for ej in lst:
+                        p3, p4 = e_all_a[ej], e_all_b[ej]
+                        d1 = (p2[0]-p1[0])*(p3[1]-p1[1]) - (p2[1]-p1[1])*(p3[0]-p1[0])
+                        d2 = (p2[0]-p1[0])*(p4[1]-p1[1]) - (p2[1]-p1[1])*(p4[0]-p1[0])
+                        d3 = (p4[0]-p3[0])*(p1[1]-p3[1]) - (p4[1]-p3[1])*(p1[0]-p3[0])
+                        d4 = (p4[0]-p3[0])*(p2[1]-p3[1]) - (p4[1]-p3[1])*(p2[0]-p3[0])
+                        if (d1 * d2 < 0) and (d3 * d4 < 0):
+                            bad = True
+                            break
+                    if bad:
+                        break
+                if bad:
+                    continue
+            # same-pass overlap guard: candidate vs quads added this pass
+            if added_quads:
+                Pq = P[np.asarray(added_quads)]  # (A,4,2)
+                cq = Pq.mean(axis=1)
+                mid0 = (P[i] + P[j] + P[i2] + P[j2]) / 4.0
+                if float(np.linalg.norm(cq - mid0, axis=1).min()) < 0.35 * cell:
+                    continue
+                cand_e = np.stack([P[[i, j]], P[[j, j2]], P[[j2, i2]], P[[i2, i]]])
+                pe = np.stack([Pq[:, [0, 1]], Pq[:, [1, 2]], Pq[:, [2, 3]], Pq[:, [3, 0]]], axis=1).reshape(-1, 2, 2)
+                bad = False
+                for p1, p2 in cand_e:
+                    d1 = (p2[0]-p1[0])*(pe[:, 0, 1]-p1[1]) - (p2[1]-p1[1])*(pe[:, 0, 0]-p1[0])
+                    d2 = (p2[0]-p1[0])*(pe[:, 1, 1]-p1[1]) - (p2[1]-p1[1])*(pe[:, 1, 0]-p1[0])
+                    d3 = (pe[:, 1, 0]-pe[:, 0, 0])*(p1[1]-pe[:, 0, 1]) - (pe[:, 1, 1]-pe[:, 0, 1])*(p1[0]-pe[:, 0, 0])
+                    d4 = (pe[:, 1, 0]-pe[:, 0, 0])*(p2[1]-pe[:, 0, 1]) - (pe[:, 1, 1]-pe[:, 0, 1])*(p2[0]-pe[:, 0, 0])
+                    if np.any((d1 * d2 < 0) & (d3 * d4 < 0)):
+                        bad = True
+                        break
+                if bad:
                     continue
             if mesh.add_quad(i, j, j2, i2):
                 new_front.append((i2, j2))
+                added_quads.append((i, j, j2, i2))
                 added += 1
         if added == 0:
             break
@@ -436,50 +485,75 @@ def bridge_components(
     cell: float,
     inside=None,
     max_gap: float | None = None,
-    max_iter: int = 500,
+    max_iter: int = 800,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Stitch disconnected edge-components together: repeatedly find the
-    closest pair of boundary edges from different components (gap <= max_gap)
-    and add a convex quad between them.  Stops when one component remains
-    or no valid bridge is found."""
+    """Close narrow gaps: repeatedly find the closest pair of boundary edges
+    that face each other (outward normals opposed, midpoint gap <= max_gap,
+    different or same component) and stitch them with a convex quad.
+    Stops when no valid stitch is found."""
     from scipy.spatial import cKDTree
+    from collections import defaultdict
 
     if max_gap is None:
-        max_gap = 2.5 * cell
+        max_gap = 3.5 * cell
     pts = pts.copy()
     quads = [tuple(int(x) for x in q) for q in quads]
-    min_area = 0.2 * cell * cell
+    min_area = 0.05 * cell * cell
     it = 0
     while it < max_iter:
         it += 1
-        labels = _edge_components(np.asarray(quads, dtype=np.int64))
-        nc = int(labels.max()) + 1
-        if nc <= 1:
-            break
-        be = _boundary_edges(np.asarray(quads, dtype=np.int64))
-        if len(be) == 0:
-            break
-        # outward normal per boundary edge (away from its quad centroid)
         qarr = np.asarray(quads, dtype=np.int64)
+        if len(qarr) == 0:
+            break
+        obe = oriented_boundary_edges(qarr)
+        if not obe:
+            break
         cen = pts[qarr].mean(axis=1)
-        # map edge -> owning quad
-        from collections import defaultdict
+        # outward normal per boundary edge (away from owning quad centroid)
         edge2q = defaultdict(list)
         for qi, (a, b, c, d) in enumerate(quads):
             for u, v in ((a, b), (b, c), (c, d), (d, a)):
                 edge2q[(min(u, v), max(u, v))].append(qi)
-        mids = pts[be].mean(axis=1)  # (M,2)
+        nrm = []
+        for (u, v) in obe:
+            n = left_normal(pts[u], pts[v])
+            mid = (pts[u] + pts[v]) / 2
+            qi = edge2q[(min(u, v), max(u, v))][0]
+            if np.dot(n, cen[qi] - mid) > 0:
+                n = -n  # make it point away from the quad (outward)
+            nrm.append(n)
+        nrm = np.asarray(nrm)
+        mids = np.asarray([(pts[u] + pts[v]) / 2 for (u, v) in obe])
+        segs = np.asarray([(pts[u], pts[v]) for (u, v) in obe])
+
+        def seg_seg_dist(x, y):
+            p1, p2 = segs[x]
+            p3, p4 = segs[y]
+            def pt_seg(a, b, pp):
+                d = b - a
+                L2 = float(d @ d)
+                t = 0.0 if L2 == 0 else max(0.0, min(1.0, float((pp - a) @ d) / L2))
+                return float(np.linalg.norm(pp - (a + t * d)))
+            return min(pt_seg(p1, p2, p3), pt_seg(p1, p2, p4), pt_seg(p3, p4, p1), pt_seg(p3, p4, p2))
+
+        # global edge tree for overlap rejection of stitch quads
+        qQ = pts[qarr]
+        e_all = np.stack([qQ[:, [0, 1]], qQ[:, [1, 2]], qQ[:, [2, 3]], qQ[:, [3, 0]]], axis=1).reshape(-1, 2, 2)
+        etree = cKDTree(e_all.mean(axis=1))
+        e_a, e_b = e_all[:, 0], e_all[:, 1]
         tree = cKDTree(mids)
-        pairs = tree.query_pairs(max_gap)
+        # midpoint radius must cover half the longest edge plus the gap
+        pairs = tree.query_pairs(max_gap + 4.0 * cell)
+        pairs = sorted(pairs, key=lambda pr: np.linalg.norm(mids[pr[0]] - mids[pr[1]]))[:4000]
+        pairs = [(i, j) for (i, j) in pairs if seg_seg_dist(i, j) <= max_gap]
+        pairs.sort(key=lambda pr: seg_seg_dist(*pr))
         best = None
-        for i, j in sorted(pairs, key=lambda pr: np.linalg.norm(mids[pr[0]] - mids[pr[1]])):
-            e1, e2 = be[i], be[j]
-            if labels[edge2q[tuple(sorted(e1.tolist()))][0]] == labels[edge2q[tuple(sorted(e2.tolist()))][0]]:
-                continue
+        for i, j in pairs:
+            if np.dot(nrm[i], nrm[j]) > 0.0:
+                continue  # must at least oppose each other (crack sides)
+            e1, e2 = obe[i], obe[j]
             i1, j1 = int(e1[0]), int(e1[1])
             i2, j2 = int(e2[0]), int(e2[1])
-            # candidate stitch quads (reverse both boundary edges so the new
-            # quad lies between them); try both orientations of e2
             for cand in ((j1, i1, i2, j2), (j1, i1, j2, i2), (i1, j1, i2, j2), (i1, j1, j2, i2)):
                 a, b, c, d = cand
                 if len({a, b, c, d}) < 4:
@@ -491,10 +565,27 @@ def bridge_components(
                 mid = pts[[a, b, c, d]].mean(axis=0)
                 if inside is not None and not inside(mid):
                     continue
-                # reject if centroid lands on an existing quad (overlap)
-                if len(cen):
-                    if float(np.linalg.norm(cen - mid, axis=1).min()) < 0.6 * cell:
-                        continue
+                if len(cen) and float(np.linalg.norm(cen - mid, axis=1).min()) < 0.15 * cell:
+                    continue
+                # stitch quad must not cross any existing edge
+                cand_e = np.stack([pts[[a, b]], pts[[b, c]], pts[[c, d]], pts[[d, a]]])
+                idxs = cKDTree(cand_e.mean(axis=1)).query_ball_tree(etree, 2.5 * cell)
+                bad = False
+                for ci, lst in enumerate(idxs):
+                    p1, p2 = cand_e[ci]
+                    for ej in lst:
+                        p3, p4 = e_a[ej], e_b[ej]
+                        d1 = (p2[0]-p1[0])*(p3[1]-p1[1]) - (p2[1]-p1[1])*(p3[0]-p1[0])
+                        d2 = (p2[0]-p1[0])*(p4[1]-p1[1]) - (p2[1]-p1[1])*(p4[0]-p1[0])
+                        d3 = (p4[0]-p3[0])*(p1[1]-p3[1]) - (p4[1]-p3[1])*(p1[0]-p3[0])
+                        d4 = (p4[0]-p3[0])*(p2[1]-p3[1]) - (p4[1]-p3[1])*(p2[0]-p3[0])
+                        if (d1 * d2 < 0) and (d3 * d4 < 0):
+                            bad = True
+                            break
+                    if bad:
+                        break
+                if bad:
+                    continue
                 best = cand
                 break
             if best is not None:
@@ -503,6 +594,425 @@ def bridge_components(
             break
         quads.append(best)
     return pts, np.asarray(quads, dtype=np.int64).reshape(-1, 4)
+
+def oriented_boundary_edges(quads: np.ndarray) -> list[tuple[int, int]]:
+    """Boundary edges (belonging to exactly one quad) oriented so the owning
+    quad is on the left: (u, v).  The empty side is on the right."""
+    from collections import Counter
+
+    cnt = Counter()
+    for a, b, c, d in quads:
+        for u, v in ((a, b), (b, c), (c, d), (d, a)):
+            cnt[(min(u, v), max(u, v))] += 1
+    out = []
+    for a, b, c, d in quads:
+        for u, v in ((a, b), (b, c), (c, d), (d, a)):
+            if cnt[(min(u, v), max(u, v))] == 1:
+                out.append((int(u), int(v)))
+    return out
+
+
+def fill_holes(
+    pts: np.ndarray,
+    quads: np.ndarray,
+    fixed: np.ndarray,
+    cell: float,
+    merge_tol: float,
+    inside=None,
+    rounds: int = 3,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fill every hole / boundary gap: seed the advancing front with ALL
+    oriented boundary edges reversed (empty region on the left) and advance.
+    The `inside` guard kills edges that would leave the core square, so the
+    outer boundary itself is never re-filled outward."""
+    pts = np.asarray(pts, dtype=np.float64).copy()
+    quads = [tuple(int(x) for x in q) for q in np.asarray(quads, dtype=np.int64)]
+    fixed = np.asarray(fixed, dtype=bool).copy()
+    for _ in range(rounds):
+        obe = oriented_boundary_edges(np.asarray(quads, dtype=np.int64))
+        if not obe:
+            break
+        mesh = FrontMesh()
+        mesh.points = [list(p) for p in pts]
+        mesh.quads = list(quads)
+        mesh.fixed = {i for i in np.where(fixed)[0]}
+        # keep only reversed edges whose advance side is empty (not inside an
+        # existing quad) -- guards against mis-wound/flipped boundary edges
+        from scipy.spatial import cKDTree as _KD
+        qarr = np.asarray(quads, dtype=np.int64)
+        qcen = pts[qarr].mean(axis=1)
+        qtree = _KD(qcen)
+        qQ = pts[qarr]
+
+        def in_any_quad(x, y):
+            for qi in qtree.query_ball_point([x, y], 2.5 * cell):
+                q = qQ[qi]
+                pos = neg = True
+                for k in range(4):
+                    p0, p1 = q[k], q[(k + 1) % 4]
+                    cr = (p1[0]-p0[0])*(y-p0[1]) - (p1[1]-p0[1])*(x-p0[0])
+                    pos &= cr > 0
+                    neg &= cr < 0
+                if pos or neg:
+                    return True
+            return False
+
+        front = []
+        for (u, v) in obe:
+            pu, pv = pts[u], pts[v]
+            n = left_normal(pv, pu)  # left of reversed edge (v,u)
+            mx, my = (pu[0] + pv[0]) / 2 + 0.5 * cell * n[0], (pu[1] + pv[1]) / 2 + 0.5 * cell * n[1]
+            if not in_any_quad(mx, my):
+                front.append((v, u))
+        mesh.front = front
+        before = len(mesh.quads)
+        # hole interiors are empty by construction: keep the edge-crossing
+        # guard (catches mis-wound edges) but drop the centroid check, which
+        # rejects every quad in narrow gaps
+        advance_front(mesh, cell, merge_tol, 80, inside=inside, centroid_check=False, min_area_frac=0.02)
+        leftover_close(mesh, cell)
+        pts = np.asarray(mesh.points, dtype=np.float64)
+        quads = np.asarray(mesh.quads, dtype=np.int64).reshape(-1, 4)
+        fixed = np.zeros(len(pts), dtype=bool)
+        fixed[list(mesh.fixed)] = True
+        pts, quads, fixed = weld_nodes(pts, quads, fixed, merge_tol)
+        if len(quads) == before:
+            break
+    return pts, quads, fixed
+
+
+def drop_crossing_quads(
+    pts: np.ndarray,
+    quads: np.ndarray,
+    fixed: np.ndarray,
+    cell: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Remove quads whose edges properly cross another quad's edge (overlap).
+    Of each crossing pair, drop the quad with fewer fixed nodes; ties broken
+    by smaller area.  Returns (pts, quads, fixed, n_removed); points are not
+    compacted (callers weld afterwards)."""
+    from scipy.spatial import cKDTree
+
+    quads = np.asarray(quads, dtype=np.int64)
+    if len(quads) == 0:
+        return pts, quads, fixed, 0
+    Q = pts[quads]
+    E = np.stack([Q[:, [0, 1]], Q[:, [1, 2]], Q[:, [2, 3]], Q[:, [3, 0]]], axis=1)
+    alledges = E.reshape(-1, 2, 2)
+    ea, eb = alledges[:, 0], alledges[:, 1]
+    qi_of_edge = np.repeat(np.arange(len(quads)), 4)
+    tree = cKDTree(alledges.mean(axis=1))
+    cand = tree.query_pairs(3.0 * cell)
+    cross = set()
+    for i, j in cand:
+        qi, qj = qi_of_edge[i], qi_of_edge[j]
+        if qi == qj:
+            continue
+        p1, p2, p3, p4 = ea[i], eb[i], ea[j], eb[j]
+        d1 = (p2[0]-p1[0])*(p3[1]-p1[1]) - (p2[1]-p1[1])*(p3[0]-p1[0])
+        d2 = (p2[0]-p1[0])*(p4[1]-p1[1]) - (p2[1]-p1[1])*(p4[0]-p1[0])
+        d3 = (p4[0]-p3[0])*(p1[1]-p3[1]) - (p4[1]-p3[1])*(p1[0]-p3[0])
+        d4 = (p4[0]-p3[0])*(p2[1]-p3[1]) - (p4[1]-p3[1])*(p2[0]-p3[0])
+        if (d1 * d2 < 0) and (d3 * d4 < 0):
+            cross.add((int(min(qi, qj)), int(max(qi, qj))))
+    if not cross:
+        return pts, quads, fixed, 0
+    area = 0.5 * np.abs(
+        (Q[:, 2, 0]-Q[:, 0, 0])*(Q[:, 3, 1]-Q[:, 1, 1])
+        - (Q[:, 2, 1]-Q[:, 0, 1])*(Q[:, 3, 0]-Q[:, 1, 0])
+    )
+    nfix = fixed[quads].sum(axis=1)
+    drop = set()
+    for qi, qj in cross:
+        if qi in drop or qj in drop:
+            continue
+        ki, kj = int(nfix[qi]), int(nfix[qj])
+        if ki != kj:
+            drop.add(qi if ki < kj else qj)
+        else:
+            drop.add(qi if area[qi] <= area[qj] else qj)
+    keep = np.array([i for i in range(len(quads)) if i not in drop])
+    return pts, quads[keep], fixed, len(drop)
+
+
+def fix_nonconvex(
+    pts: np.ndarray,
+    quads: np.ndarray,
+    fixed: np.ndarray,
+    cell: float,
+    iters: int = 10,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Relocate reflex vertices of non-convex quads to the mean of their
+    edge-neighbors; a move is accepted only if every incident quad keeps
+    positive area and the incident non-convex count strictly decreases."""
+    pts = np.asarray(pts, dtype=np.float64).copy()
+    quads = np.asarray(quads, dtype=np.int64)
+    if len(quads) == 0:
+        return pts, quads
+    min_area = 0.05 * cell * cell
+    node_quads: dict[int, list[int]] = {}
+    node_nbrs: dict[int, set[int]] = {}
+    for qi, (a, b, c, d) in enumerate(quads):
+        for u, v in ((a, b), (b, c), (c, d), (d, a)):
+            node_quads.setdefault(int(u), []).append(qi)
+            node_nbrs.setdefault(int(u), set()).add(int(v))
+            node_nbrs.setdefault(int(v), set()).add(int(u))
+
+    def quad_ok(qi, P):
+        q = P[quads[qi]]
+        a = 0.5 * abs((q[2,0]-q[0,0])*(q[3,1]-q[1,1]) - (q[2,1]-q[0,1])*(q[3,0]-q[1,0]))
+        return a > min_area
+
+    def is_convex(qi, P):
+        return _quad_convex_ccw(P, *quads[qi])
+
+    for _ in range(iters):
+        bad = [qi for qi in range(len(quads)) if not is_convex(qi, pts)]
+        if not bad:
+            break
+        moved = False
+        for qi in bad:
+            q = pts[quads[qi]]
+            reflex = None
+            for k in range(4):
+                p0, p1, p2 = q[k], q[(k+1) % 4], q[(k+2) % 4]
+                if (p1[0]-p0[0])*(p2[1]-p0[1]) - (p1[1]-p0[1])*(p2[0]-p0[0]) <= 0:
+                    reflex = int(quads[qi][k])
+                    break
+            if reflex is None or fixed[reflex]:
+                continue
+            cand = pts[list(node_nbrs[reflex])].mean(axis=0)
+            incident = node_quads[reflex]
+            before = sum(0 if is_convex(qj, pts) else 1 for qj in incident)
+            old = pts[reflex].copy()
+            pts[reflex] = cand
+            after = sum(0 if is_convex(qj, pts) else 1 for qj in incident)
+            if after < before and all(quad_ok(qj, pts) for qj in incident):
+                moved = True
+            else:
+                pts[reflex] = old
+        if not moved:
+            break
+    return pts, quads
+
+
+def boundary_loops(quads: np.ndarray) -> list[list[int]]:
+    """Closed loops of directed boundary edges (mesh on the left of each
+    edge, so loops wind CW around holes / CCW around the outer boundary)."""
+    from collections import defaultdict
+
+    out_adj = defaultdict(list)
+    for (u, v) in oriented_boundary_edges(quads):
+        out_adj[u].append(v)
+    seen = set()
+    loops = []
+    for (u, v) in oriented_boundary_edges(quads):
+        if (u, v) in seen:
+            continue
+        loop = [u]
+        prev, cur = u, v
+        while cur != u:
+            if (prev, cur) in seen:
+                break
+            loop.append(cur)
+            seen.add((prev, cur))
+            nxt = [w for w in out_adj[cur] if (cur, w) not in seen]
+            if not nxt:
+                break
+            prev, cur = cur, nxt[0]
+        if cur == u and len(loop) >= 3:
+            loops.append(loop)
+    return loops
+
+
+def collapse_small_holes(
+    pts: np.ndarray,
+    quads: np.ndarray,
+    fixed: np.ndarray,
+    on_outer,
+    cell: float,
+    max_edges: int = 8,
+    max_rounds: int = 60,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Eliminate small hole loops by collapsing their shortest boundary edge
+    (welding the two endpoints); degenerate quads are dropped by the weld.
+    `on_outer(node_id)` tells whether a node lies on the core square."""
+    pts = np.asarray(pts, dtype=np.float64).copy()
+    quads = np.asarray(quads, dtype=np.int64).reshape(-1, 4)
+    fixed = np.asarray(fixed, dtype=bool).copy()
+    for _ in range(max_rounds):
+        loops = boundary_loops(quads)
+        holes = [l for l in loops if not all(on_outer(i) for i in l)]
+        holes = [l for l in holes if len(l) <= max_edges]
+        if not holes:
+            break
+        holes.sort(key=len)
+        l = holes[0]
+        # shortest adjacent pair of the hole loop
+        best = None
+        m = len(l)
+        for k in range(m):
+            u, v = l[k], l[(k + 1) % m]
+            d = float(np.linalg.norm(pts[u] - pts[v]))
+            if best is None or d < best[0]:
+                best = (d, u, v)
+        _, u, v = best
+        # weld u and v into one node (prefer fixed representative)
+        keep, drop = (u, v) if (fixed[u] and not fixed[v]) or (fixed[u] == fixed[v] and u < v) else (v, u)
+        remap = np.arange(len(pts))
+        remap[drop] = keep
+        nq = []
+        for q in quads:
+            r = remap[q]
+            if len(set(r.tolist())) == 4:
+                nq.append(tuple(int(x) for x in r))
+        quads = np.asarray(nq, dtype=np.int64).reshape(-1, 4)
+        pts, quads, fixed = weld_nodes(pts, quads, fixed, 1e-9)  # compact
+    return pts, quads, fixed
+
+
+def fill_hole_loops(
+    pts: np.ndarray,
+    quads: np.ndarray,
+    fixed: np.ndarray,
+    outer_box,
+    merge_tol: float,
+    rounds: int = 3,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fill each hole loop individually: seed a front from that loop's
+    boundary edges only (loop interior is empty by construction) and advance
+    with a step of half the shortest loop edge.  No global overlap checks --
+    impossible inside a hole; front-vs-front zip handles meetings."""
+    cx, cy, cu, su, half = outer_box
+
+    def on_outer(i) -> bool:
+        p = pts[i]
+        dx, dy = p[0] - cx, p[1] - cy
+        a = dx * cu + dy * su
+        b = -dx * su + dy * cu
+        return abs(abs(a) - half) < 3.0 or abs(abs(b) - half) < 3.0
+
+    pts = np.asarray(pts, dtype=np.float64).copy()
+    quads = np.asarray(quads, dtype=np.int64).reshape(-1, 4)
+    fixed = np.asarray(fixed, dtype=bool).copy()
+    for _ in range(rounds):
+        loops = [l for l in boundary_loops(quads) if not all(on_outer(i) for i in l)]
+        if not loops:
+            break
+        loops.sort(key=len)
+        before = len(quads)
+        for l in loops:
+            obe = oriented_boundary_edges(quads)
+            inset = set(l)
+            front = [(v, u) for (u, v) in obe if u in inset and v in inset]
+            if not front:
+                continue
+            le = min(
+                float(np.linalg.norm(pts[u] - pts[v])) for (u, v) in front
+            )
+            c = max(le / 2.0, 1e-3)
+            mesh = FrontMesh()
+            mesh.points = [list(p) for p in pts]
+            mesh.quads = [tuple(q) for q in quads]
+            mesh.fixed = {i for i in np.where(fixed)[0]}
+            mesh.front = front
+            advance_front(mesh, c, merge_tol, 40, inside=None, centroid_check=False, min_area_frac=0.01)
+            leftover_close(mesh, c)
+            pts = np.asarray(mesh.points, dtype=np.float64)
+            quads = np.asarray(mesh.quads, dtype=np.int64).reshape(-1, 4)
+            fixed = np.zeros(len(pts), dtype=bool)
+            fixed[list(mesh.fixed)] = True
+            pts, quads, fixed = weld_nodes(pts, quads, fixed, merge_tol)
+        if len(quads) == before:
+            break
+    return pts, quads, fixed
+
+
+def close_cracks(
+    pts: np.ndarray,
+    quads: np.ndarray,
+    fixed: np.ndarray,
+    on_outer,
+    tol: float,
+    max_rounds: int = 300,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Close cracks between facing boundary edges: repeatedly find the pair of
+    non-outer boundary edges with minimal segment-segment distance below tol
+    whose outward normals oppose (dot < -0.2), then weld their closest endpoint
+    pair.  Quads spanning the welded pair degenerate and are dropped, sealing
+    the crack.  Only facing cross-edge pairs are welded, so real cell edges
+    are never collapsed."""
+    from scipy.spatial import cKDTree
+    from collections import defaultdict
+
+    def seg_seg_dist(p1, p2, p3, p4) -> float:
+        def pt_seg(a, b, p):
+            d = b - a
+            L2 = float(d @ d)
+            t = 0.0 if L2 == 0 else max(0.0, min(1.0, float((p - a) @ d) / L2))
+            return float(np.linalg.norm(p - (a + t * d)))
+        return min(pt_seg(p1, p2, p3), pt_seg(p1, p2, p4), pt_seg(p3, p4, p1), pt_seg(p3, p4, p2))
+
+    pts = np.asarray(pts, dtype=np.float64).copy()
+    quads = np.asarray(quads, dtype=np.int64).reshape(-1, 4)
+    fixed = np.asarray(fixed, dtype=bool).copy()
+    for _ in range(max_rounds):
+        obe = [e for e in oriented_boundary_edges(quads) if not (on_outer(e[0]) and on_outer(e[1]))]
+        if len(obe) < 2:
+            break
+        edge2q = defaultdict(list)
+        for qi, (a, b, c, d) in enumerate(quads):
+            for u, v in ((a, b), (b, c), (c, d), (d, a)):
+                edge2q[(min(u, v), max(u, v))].append(qi)
+        cen = pts[quads].mean(axis=1)
+        nrm = []
+        for (u, v) in obe:
+            n = left_normal(pts[u], pts[v])
+            mid = (pts[u] + pts[v]) / 2
+            qi = edge2q[(min(u, v), max(u, v))][0]
+            if np.dot(n, cen[qi] - mid) > 0:
+                n = -n
+            nrm.append(n)
+        nrm = np.asarray(nrm)
+        segs = np.asarray([(pts[u], pts[v]) for (u, v) in obe])  # (M,2,2)
+        ends = sorted({int(x) for e in obe for x in e})
+        etree = cKDTree(pts[ends])
+        best = None
+        for a, b in etree.query_pairs(tol):
+            ia, ib = ends[a], ends[b]
+            # candidate edge indices touching these endpoints
+            cand = [k for k, e in enumerate(obe) if ia in e or ib in e]
+            for x in cand:
+                for y in cand:
+                    if x >= y:
+                        continue
+                    if obe[x] == obe[y]:
+                        continue
+                    if ia in obe[x] and ia in obe[y] and ib in obe[x] and ib in obe[y]:
+                        continue
+                    if np.dot(nrm[x], nrm[y]) > -0.2:
+                        continue
+                    d = seg_seg_dist(segs[x, 0], segs[x, 1], segs[y, 0], segs[y, 1])
+                    if d < tol and (best is None or d < best[0]):
+                        best = (d, x, y)
+        if best is None:
+            break
+        _, x, y = best
+        e1, e2 = obe[x], obe[y]
+        # closest endpoint pair across the two edges
+        dd = [(float(np.linalg.norm(pts[a] - pts[b])), a, b) for a in e1 for b in e2]
+        _, u, v = min(dd)
+        keep, drop = (u, v) if (fixed[u] and not fixed[v]) or (fixed[u] == fixed[v] and u < v) else (v, u)
+        remap = np.arange(len(pts))
+        remap[drop] = keep
+        nq = []
+        for q in quads:
+            r = remap[q]
+            if len(set(r.tolist())) == 4:
+                nq.append(tuple(int(x) for x in r))
+        quads = np.asarray(nq, dtype=np.int64).reshape(-1, 4)
+        pts, quads, fixed = weld_nodes(pts, quads, fixed, 1e-9)
+    return pts, quads, fixed
 
 def mesh_core_strips(
     center: tuple[float, float],
@@ -532,6 +1042,13 @@ def mesh_core_strips(
         b = -dx * su + dy * cu
         return abs(a) <= half + margin and abs(b) <= half + margin
 
+    def inside_strict(p) -> bool:
+        # no margin: hole filling must never grow outside the core square
+        dx, dy = p[0] - cx, p[1] - cy
+        a = dx * cu + dy * su
+        b = -dx * su + dy * cu
+        return abs(a) <= half and abs(b) <= half
+
     mesh = FrontMesh()
     square_boundary_front(mesh, center, half, angle_deg, q4)
     mesh, _clipped = street_strips(segs, center, half, angle_deg, cell, strip_width, mesh=mesh)
@@ -543,12 +1060,75 @@ def mesh_core_strips(
     quads = np.asarray(mesh.quads, dtype=np.int64).reshape(-1, 4)
     fixed = np.zeros(len(pts), dtype=bool)
     fixed[list(mesh.fixed)] = True
-    # weld near-coincident nodes, then stitch any disconnected islands
+    # repair loop: weld, stitch narrow gaps, fill holes with the advancing
+    # front at decreasing step, drop overlapping quads, fix non-convex quads
+    outer_box = (cx, cy, cu, su, half)
     pts, quads, fixed = weld_nodes(pts, quads, fixed, merge_tol)
-    pts, quads = bridge_components(pts, quads, cell, inside=inside)
+    for _ in range(3):
+        n0 = len(quads)
+        pts, quads = bridge_components(pts, quads, cell, inside=inside_strict, max_gap=3.5 * cell)
+        pts, quads, fixed = weld_nodes(pts, quads, fixed, merge_tol)
+        for c in (cell,):
+            pts, quads, fixed = fill_holes(pts, quads, fixed, c, merge_tol, inside=inside_strict)
+        pts, quads, fixed = weld_nodes(pts, quads, fixed, merge_tol)
+        pts, quads, fixed, n_drop = drop_crossing_quads(pts, quads, fixed, cell)
+        if n_drop:
+            pts, quads, fixed = weld_nodes(pts, quads, fixed, merge_tol)
+        pts, quads = fix_nonconvex(pts, quads, fixed, cell)
+        pts, quads, fixed = weld_nodes(pts, quads, fixed, merge_tol)
+        if len(quads) == n0 and n_drop == 0:
+            break
+    # converge the tail: removals first, per-loop hole fill LAST (dropping
+    # quads after filling would reopen holes)
+    for _ in range(2):
+        n0 = len(quads)
+        pts, quads, fixed, n_drop = drop_crossing_quads(pts, quads, fixed, cell)
+        pts, quads, fixed = weld_nodes(pts, quads, fixed, merge_tol)
+        for c in (cell,):
+            pts, quads, fixed = fill_holes(pts, quads, fixed, c, merge_tol, inside=inside_strict)
+        pts, quads, fixed = fill_hole_loops(pts, quads, fixed, outer_box, merge_tol, rounds=5)
+        pts, quads = bridge_components(pts, quads, cell, inside=inside_strict, max_gap=10.0 * cell)
+        pts, quads, fixed = weld_nodes(pts, quads, fixed, merge_tol)
+        if len(quads) == n0 and n_drop == 0:
+            break
+    for c in (cell,):
+        pts, quads, fixed = fill_holes(pts, quads, fixed, c, merge_tol, inside=inside_strict)
+    pts, quads, fixed = fill_hole_loops(pts, quads, fixed, outer_box, merge_tol, rounds=8)
+    pts, quads = bridge_components(pts, quads, cell, inside=inside_strict, max_gap=10.0 * cell)
+    # drop tiny islands that could not be bridged, then refill the region
+    labels = _edge_components(quads)
+    if labels.max() > 0:
+        sizes = np.bincount(labels)
+        main = int(np.argmax(sizes))
+        tiny = sizes < max(3, 0.01 * len(quads))
+        tiny[main] = False
+        if tiny.any():
+            quads = quads[~tiny[labels]]
+            pts, quads, fixed = fill_holes(pts, quads, fixed, cell, merge_tol, inside=inside_strict)
+            pts, quads, fixed = fill_hole_loops(pts, quads, fixed, outer_box, merge_tol, rounds=5)
+            pts, quads = bridge_components(pts, quads, cell, inside=inside_strict, max_gap=10.0 * cell)
+    # final crossing cleanup: drop overlapping quads, refill, restitch;
+    # the VERY LAST structural op is a drop so no crossing quad survives
+    for _ in range(3):
+        pts, quads, fixed, n_drop = drop_crossing_quads(pts, quads, fixed, cell)
+        if n_drop == 0:
+            break
+        pts, quads, fixed = fill_holes(pts, quads, fixed, cell, merge_tol, inside=inside_strict)
+        pts, quads, fixed = fill_hole_loops(pts, quads, fixed, outer_box, merge_tol, rounds=5)
+        pts, quads = bridge_components(pts, quads, cell, inside=inside_strict, max_gap=10.0 * cell)
+    pts, quads, fixed, _ = drop_crossing_quads(pts, quads, fixed, cell)
+    # compaction-only weld from here on: merging nodes now would collapse
+    # freshly filled quads and reopen holes
+    pts, quads, fixed = weld_nodes(pts, quads, fixed, 1e-9)
+    pts, quads = fix_nonconvex(pts, quads, fixed, cell)
+    pts, quads, fixed = weld_nodes(pts, quads, fixed, 1e-9)
     pts = smooth_quads(pts, quads, fixed, smooth_iter, smooth_omega)
-    # drop any quad that ended up non-positive (should not happen)
+    # drop only truly degenerate quads (proper diagonal area); small fill
+    # quads are legitimate and must stay or holes reopen
     q = pts[quads]
-    area = (q[:, 1, 0] - q[:, 0, 0]) * (q[:, 3, 1] - q[:, 0, 1]) - (q[:, 3, 0] - q[:, 0, 0]) * (q[:, 1, 1] - q[:, 0, 1])
-    keep = area > 1.0  # drop degenerate slivers
+    area = 0.5 * np.abs(
+        (q[:, 2, 0] - q[:, 0, 0]) * (q[:, 3, 1] - q[:, 1, 1])
+        - (q[:, 2, 1] - q[:, 0, 1]) * (q[:, 3, 0] - q[:, 1, 0])
+    )
+    keep = area > 1e-6
     return pts, quads[keep]

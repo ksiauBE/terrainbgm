@@ -186,6 +186,14 @@ def simplify_extreme_points(segments: list) -> list:
     return out
 
 
+def clip_segments_disc(segs, center, radius: float):
+    """Keep segments whose midpoint lies within radius of center (test helper)."""
+    import numpy as np
+
+    c = np.asarray(center, dtype=float)
+    return [s for s in segs if np.linalg.norm((s[0] + s[1]) / 2.0 - c) <= radius]
+
+
 def load_street_polylines(path: str | Path) -> list:
     """Load a streets GeoJSON as a list of polylines (lists of [x, y])."""
     import json

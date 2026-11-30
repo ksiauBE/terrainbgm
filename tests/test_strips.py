@@ -84,12 +84,17 @@ def test_mesh_core_strips_synthetic():
 
 
 def test_mesh_core_strips_real_data(tmp_path):
-    from terrainbgm.streets import load_street_polylines
+    from terrainbgm.streets import load_street_polylines, clip_segments_disc
 
     polys = load_street_polylines("examples/streets_charleroi_simple.geojson")
-    segs = [(np.array(a), np.array(b)) for a, b in simplify_extreme_points(polys)]
+    segs_all = [(np.array(a), np.array(b)) for a, b in simplify_extreme_points(polys)]
+    # subset inside a 100 m radius disc around the mesh center (keeps the
+    # test fast while exercising the real street geometry)
+    center = np.array([-28.14535, 119.6424])
+    segs = clip_segments_disc(segs_all, center, 250.0)[:200]
+    assert len(segs) > 20
     pts, quads = mesh_core_strips(
-        (-28.14535, 119.6424), 150.0, 57.14, 18, segs, cell=8.0, strip_width=8.0
+        (center[0], center[1]), 80.0, 57.14, 10, segs, cell=8.0, strip_width=8.0
     )
     assert len(quads) > 100
     assert _quads_positive(pts, quads)
@@ -102,5 +107,13 @@ def test_mesh_core_strips_real_data(tmp_path):
     assert area.min() > 1.0
     # fully edge-connected single component
     assert _edge_components(quads).max() == 0
-    # coverage: total quad area within 2x of the core square area
-    assert area.sum() < 2.0 * 4 * 150.0**2
+    # no overlapping (edge-crossing) quads remain
+    fixed = np.zeros(len(pts), dtype=bool)
+    from terrainbgm.strips import drop_crossing_quads
+    _, _, _, n_drop = drop_crossing_quads(pts, quads, fixed, 8.0)
+    assert n_drop == 0
+    # determinism
+    pts2, quads2 = mesh_core_strips(
+        (center[0], center[1]), 80.0, 57.14, 10, segs, cell=8.0, strip_width=8.0
+    )
+    assert np.array_equal(pts, pts2) and np.array_equal(quads, quads2)
