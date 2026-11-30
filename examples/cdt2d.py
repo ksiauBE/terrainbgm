@@ -29,7 +29,7 @@ def write_vtk(path: Path, pts: np.ndarray, quads: np.ndarray, tris: np.ndarray) 
         f.write(f"POINTS {n} float\n")
         for x, y in pts:
             f.write(f"{x:.6f} {y:.6f} 0.000\n")
-        f.write(f"POLYGONS {ncells} {ncells * 5 + len(tris)}\n")
+        f.write(f"POLYGONS {ncells} {5 * len(quads) + 4 * len(tris)}\n")
         for q in quads:
             f.write(f"4 {q[0]} {q[1]} {q[2]} {q[3]}\n")
         for t in tris:
