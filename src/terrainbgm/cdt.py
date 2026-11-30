@@ -177,7 +177,7 @@ def cdt_triangulate(
     triangle area so the bulk is uniformly sized, not just the edges."""
     import triangle
 
-    opts = f"pq{min_angle}"
+    opts = "p" + (f"q{min_angle}" if min_angle > 0 else "")
     if max_area is not None:
         opts += f"a{max_area}"
     out = triangle.triangulate(
@@ -303,8 +303,8 @@ def eliminate_tris(
     (pentagon -> quad).  Only non-fixed nodes move; a fixed node may absorb a
     movable one.  Returns (points, quads, remaining_tris)."""
     P = P.copy()
-    quads = [tuple(int(x) for x in q) for q in quads]
-    tris = [tuple(int(x) for x in t) for t in tris]
+    quads = [tuple(int(x) for x in q) for q in quads if len(set(map(int, q))) == 4]
+    tris = [tuple(int(x) for x in t) for t in tris if len(set(map(int, t))) == 3]
     merge_limit = 2.0 * size
     for _ in range(max_rounds):
         if not tris:
@@ -331,7 +331,10 @@ def eliminate_tris(
                     if kind != "t" or ci == ti or tris[ci] not in tris:
                         continue
                     t2 = tris[ci]
-                    d = [x for x in t2 if x not in (u, v)][0]
+                    rest = [x for x in t2 if x not in (u, v)]
+                    if not rest:
+                        continue
+                    d = rest[0]
                     for quad in ((u, c, v, d), (u, d, v, c)):
                         if _convex_ccw(P, quad):
                             quads.append(quad)
