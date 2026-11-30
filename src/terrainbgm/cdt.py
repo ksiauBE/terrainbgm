@@ -166,12 +166,20 @@ def discretize_edges(P: np.ndarray, E: np.ndarray, size: float) -> tuple[np.ndar
     return np.asarray(new_pts), np.asarray(segs, dtype=np.int64)
 
 
-def cdt_triangulate(P: np.ndarray, S: np.ndarray, min_angle: float = 30.0) -> tuple[np.ndarray, np.ndarray]:
+def cdt_triangulate(
+    P: np.ndarray,
+    S: np.ndarray,
+    min_angle: float = 30.0,
+    max_area: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Constrained Delaunay triangulation of the PSLG (P, S).  Returns
-    (points incl. Steiner points, triangles (T,3) CCW)."""
+    (points incl. Steiner points, triangles (T,3) CCW).  `max_area` caps
+    triangle area so the bulk is uniformly sized, not just the edges."""
     import triangle
 
     opts = f"pq{min_angle}"
+    if max_area is not None:
+        opts += f"a{max_area}"
     out = triangle.triangulate(
         {"vertices": np.asarray(P, dtype=np.float64), "segments": np.asarray(S, dtype=np.int64)},
         opts,
@@ -270,14 +278,145 @@ def tri2quad(P: np.ndarray, T: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.asarray(quads, dtype=np.int64).reshape(-1, 4), np.asarray(leftover, dtype=np.int64).reshape(-1, 3)
 
 
+def fixed_mask(P: np.ndarray, center, half: float, angle_deg: float, tol: float = 1e-6) -> np.ndarray:
+    """Nodes lying on the core square boundary are fixed geometry; street
+    and Steiner points may move."""
+    th = math.radians(angle_deg)
+    cu, su = math.cos(th), math.sin(th)
+    cx, cy = center
+    d = P - np.array([cx, cy])
+    a = d[:, 0] * cu + d[:, 1] * su
+    b = -d[:, 0] * su + d[:, 1] * cu
+    return (np.abs(np.abs(a) - half) < tol) | (np.abs(np.abs(b) - half) < tol)
+
+
+def eliminate_tris(
+    P: np.ndarray,
+    quads: np.ndarray,
+    tris: np.ndarray,
+    fixed: np.ndarray,
+    size: float,
+    max_rounds: int = 400,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Eliminate leftover triangles: a tri (u,v,c) adjacent to a quad across
+    edge (u,v) forms a pentagon; weld c with one of the quad's far vertices
+    (pentagon -> quad).  Only non-fixed nodes move; a fixed node may absorb a
+    movable one.  Returns (points, quads, remaining_tris)."""
+    P = P.copy()
+    quads = [tuple(int(x) for x in q) for q in quads]
+    tris = [tuple(int(x) for x in t) for t in tris]
+    merge_limit = 2.0 * size
+    for _ in range(max_rounds):
+        if not tris:
+            break
+        edge2cell: dict[tuple[int, int], list] = defaultdict(list)
+        for qi, q in enumerate(quads):
+            for k in range(4):
+                u, v = q[k], q[(k + 1) % 4]
+                edge2cell[(min(u, v), max(u, v))].append(("q", qi))
+        for ti, t in enumerate(tris):
+            for k in range(3):
+                u, v = t[k], t[(k + 1) % 3]
+                edge2cell[(min(u, v), max(u, v))].append(("t", ti))
+        # first: pair tri-tri into quads where the union is convex
+        progress = False
+        for ti, t in enumerate(list(tris)):
+            if t not in tris:
+                continue
+            done = False
+            for k in range(3):
+                u, v = t[k], t[(k + 1) % 3]
+                c = t[(k + 2) % 3]
+                for kind, ci in edge2cell.get((min(u, v), max(u, v)), []):
+                    if kind != "t" or ci == ti or tris[ci] not in tris:
+                        continue
+                    t2 = tris[ci]
+                    d = [x for x in t2 if x not in (u, v)][0]
+                    for quad in ((u, c, v, d), (u, d, v, c)):
+                        if _convex_ccw(P, quad):
+                            quads.append(quad)
+                            tris.remove(t)
+                            tris.remove(t2)
+                            done = True
+                            break
+                    if done:
+                        break
+                if done:
+                    break
+            if done:
+                progress = True
+                break
+        if progress:
+            continue
+        edge2quad = {e: [ci for k, ci in cells if k == "q"] for e, cells in edge2cell.items()}
+        for ti, t in enumerate(list(tris)):
+            c = None
+            done = False
+            for k in range(3):
+                u, v = t[k], t[(k + 1) % 3]
+                c = t[(k + 2) % 3]
+                ekey = (min(u, v), max(u, v))
+                for qi in edge2quad.get(ekey, []):
+                    q = quads[qi]
+                    if len({u, v} & set(q)) != 2:
+                        continue
+                    # orient quad along the shared edge (either winding)
+                    kk = next(
+                        (i for i in range(4) if q[i] == u and q[(i + 1) % 4] == v),
+                        None,
+                    )
+                    if kk is None:
+                        kk = next(i for i in range(4) if q[i] == v and q[(i + 1) % 4] == u)
+                        u, v = v, u  # swap so the pentagon is built CCW
+                    f0, f1 = q[(kk + 2) % 4], q[(kk + 3) % 4]
+                    # pentagon boundary (CCW): u -> c -> v -> f0 -> f1
+                    pent = [u, c, v, f0, f1]
+                    for f in (f0, f1):
+                        if fixed[c] and fixed[f]:
+                            continue
+                        keep, drop = (c, f) if fixed[c] else (f, c)
+                        if float(np.linalg.norm(P[drop] - P[keep])) > merge_limit:
+                            continue
+                        newq = []
+                        for x in pent:
+                            y = keep if x == drop else x
+                            if not newq or newq[-1] != y:
+                                newq.append(y)
+                        if len(newq) == 5 and newq[0] == newq[-1]:
+                            newq = newq[:-1]
+                        if len(newq) != 4:
+                            continue
+                        if not _convex_ccw(P, newq):
+                            continue
+                        # apply: replace quad qi with newq, drop tri t, weld
+                        remap = {drop: keep}
+                        quads[qi] = tuple(newq)
+                        tris.remove(t)
+                        quads = [tuple(remap.get(x, x) for x in qq) for qq in quads]
+                        quads = [qq for qq in quads if len(set(qq)) == 4]
+                        tris = [tuple(remap.get(x, x) for x in tt) for tt in tris]
+                        tris = [tt for tt in tris if len(set(tt)) == 3]
+                        progress = True
+                        done = True
+                        break
+                if done:
+                    break
+            if done:
+                break
+        if not progress:
+            break
+    return P, np.asarray(quads, dtype=np.int64).reshape(-1, 4), np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+
+
 def mesh_core_cdt(
     center,
     half: float,
     angle_deg: float,
     segs: list[tuple[np.ndarray, np.ndarray]],
-    size: float = 2.0,
+    size: float = 4.0,
     min_angle: float = 30.0,
     clip: bool = True,
+    eliminate: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Full pipeline.  Returns (points, quads, leftover_tris)."""
     edges = square_boundary_edges(center, half, angle_deg)
@@ -292,6 +431,10 @@ def mesh_core_cdt(
         edges += [(np.asarray(a, float), np.asarray(b, float)) for a, b in segs]
     P, E = planar_arrangement(edges)
     P2, S = discretize_edges(P, E, size)
-    P3, T = cdt_triangulate(P2, S, min_angle)
+    max_area = 0.433 * size * size  # equilateral triangle area for edge `size`
+    P3, T = cdt_triangulate(P2, S, min_angle, max_area=max_area)
     Q, R = tri2quad(P3, T)
+    if eliminate:
+        fixed = fixed_mask(P3, center, half, angle_deg)
+        P3, Q, R = eliminate_tris(P3, Q, R, fixed, size)
     return P3, Q, R
